@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -159,10 +160,15 @@ def check_wake_consumption(
     dispatch_meta: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """
-    Local zero-quota consumption evidence for a dispatched codex wake:
-      - the thread's queued_items row (matching wake_id) disappeared, OR
-      - rollout mtime/size advanced compared with the pre-dispatch baseline.
-    A still-present queued row is definitive negative evidence.
+    Local zero-quota consumption evidence for a dispatched codex wake.
+
+    Strength hierarchy (never claim more than the data proves):
+      - strong: rollout mtime/size advanced compared with the pre-dispatch
+        baseline snapshot (primary evidence: the thread actually wrote new
+        turns after the wake was queued).
+      - weak: the queued_items row for this wake_id disappeared, but the
+        rollout did not advance. Recorded as `consumed_weak` only.
+      - negative: queued row still present, or no evidence at all.
     """
     meta = dispatch_meta if isinstance(dispatch_meta, dict) else {}
     qdb = meta.get("queue_db")
@@ -185,18 +191,55 @@ def check_wake_consumption(
     else:
         # No rollout existed before dispatch; a rollout for this thread appearing now counts as advance.
         rollout_advanced = current_rollout is not None
+    queue_row_gone = bool(meta.get("queued_row_present_at_dispatch") is True and present_now is False)
     base = {
         "queue_row_present_now": present_now,
         "queued_row_present_at_dispatch": meta.get("queued_row_present_at_dispatch"),
+        "queue_row_gone": queue_row_gone,
         "rollout_advanced": rollout_advanced,
+        "rollout_baseline": baseline_rollout,
+        "rollout_now": current_rollout,
+        "strong": False,
+        "weak": False,
+        "strength": None,
     }
     if present_now is True:
-        return {"consumed": False, "evidence": "queue_row_present", **base}
-    if meta.get("queued_row_present_at_dispatch") is True and present_now is False:
-        return {"consumed": True, "evidence": "queue_row_gone", **base}
+        return {**base, "evidence": "queue_row_present"}
     if rollout_advanced:
-        return {"consumed": True, "evidence": "rollout_advanced", **base}
-    return {"consumed": False, "evidence": "no_evidence", **base}
+        return {**base, "strong": True, "evidence": "rollout_advanced", "strength": "strong"}
+    if queue_row_gone:
+        return {**base, "weak": True, "evidence": "queue_row_gone", "strength": "weak"}
+    return {**base, "evidence": "no_evidence"}
+
+
+def codex_desktop_window_count() -> int | None:
+    """Best-effort count of open Codex Desktop (ChatGPT.app) windows on macOS.
+
+    Returns None when not detectable (non-macOS or System Events error); returns
+    0 when the app is not running or has no open windows.
+    """
+    if sys.platform != "darwin":
+        return None
+    script = 'tell application "System Events" to count windows of process "ChatGPT"'
+    try:
+        res = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except Exception:
+        return None
+    if res.returncode == 0:
+        try:
+            return int(res.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return None
+    err = ((res.stderr or "") + "\n" + (res.stdout or "")).lower()
+    if "process" in err and ("can’t get process" in err or "can't get process" in err or "not found" in err or "invalid" in err):
+        return 0
+    return None
 
 
 def send_with_adapter(

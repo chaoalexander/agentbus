@@ -8,7 +8,7 @@ from typing import Any
 
 from .events import TERMINAL_ATTEMPT_STATES, TERMINAL_RUN_STATES, derive_run_status
 from .registry import resolve_project
-from .store import connect_bus
+from .store import connect_bus, planner_close_actions
 from .wake import format_wake_message, reconcile_wake_state
 
 
@@ -56,14 +56,39 @@ def _build_why_diagnosis(
     caller = f"{run['caller_agent']}:{run['caller_session_id']}"
     acceptance = derived.get("acceptance")
     acceptance_reason = derived.get("acceptance_reason")
+    close_cmds = planner_close_actions(project_id, run_id)
 
+    if derived.get("wake_evidence_unknown"):
+        reasons.append(
+            f"wake {derived.get('wake_id')} outbox row was migrated from legacy 'sent' status: "
+            f"证据强度=unknown，迁移前无消费测量 (pre-migration consumption was never measured; evidence={derived.get('wake_evidence')})"
+        )
+    if derived.get("planner_may_be_closed") and (
+        derived.get("waiting_consume") or derived.get("wake_unconsumed") or derived.get("consumed_weak")
+    ):
+        thread = derived.get("planner_thread_id") or derived.get("wake_thread_id") or "<thread>"
+        reasons.append(
+            f"planner_may_be_closed: no open Codex desktop window was detected when this run was dispatched; "
+            f"回唤会停在队列直到你打开 thread {thread} (the wake stays queued until that thread is opened)"
+        )
+        actions.append(f"open codex thread {thread} (回唤会停在队列直到你打开 thread {thread})")
     if derived.get("waiting_consume") and active_attempt is not None:
         reasons.append(
             f"wake {derived['wake_id']} for {active_attempt['attempt_id']} was dispatched to codex thread "
             f"{derived.get('wake_thread_id')} at {_fmt_ts(derived.get('wake_dispatched_at'))}; waiting for local "
             f"consumption evidence before consume_due_at={_fmt_ts(derived.get('consume_due_at'))} "
-            "(queued row gone or rollout mtime/size advanced)"
+            "(primary: rollout mtime/size advanced; weak only: queued row gone)"
         )
+    if derived.get("consumed_weak") and active_attempt is not None:
+        reasons.append(
+            f"wake {derived['wake_id']} for {active_attempt['attempt_id']} recorded consumed_weak "
+            f"(strength=weak, evidence={derived.get('wake_evidence') or 'queue_row_gone'}): the queued_items row "
+            "disappeared but the rollout did not advance — consumption is NOT proven yet; awaiting strong "
+            "rollout mtime/size evidence or accept/reject"
+        )
+        thread = derived.get("wake_thread_id") or "<thread>"
+        actions.append(f"open codex thread {thread} to make the turn start (rollout advances) (有消息等你打开)")
+        actions.extend(close_cmds)
     if derived.get("wake_unconsumed") and active_attempt is not None:
         reasons.append(
             f"WAKE_UNCONSUMED: wake {derived['wake_id']} for {active_attempt['attempt_id']} was queued to codex "
@@ -110,12 +135,9 @@ def _build_why_diagnosis(
                 f"{run['planner_grace_s']}s (due {_fmt_ts(derived['planner_due_at'])})"
             )
         actions.append(
-            f"act as planner {caller}: agentbus dispatch --project {project_id} --retry-of {run_id} --prompt-file <fix.md>"
+            f"act as planner {caller}: must finish your turn by running one of accept / reject / dispatch:"
         )
-        actions.append(f"or accept this result: agentbus accept --project {project_id} --run {run_id}")
-        actions.append(
-            f"or reject with reason: agentbus reject --project {project_id} --run {run_id} --reason \"<why>\""
-        )
+        actions.extend(close_cmds)
         actions.append(f"or resume this run: agentbus claim --project {project_id} --run {run_id} --agent <worker>")
         actions.append(f"or abandon: agentbus cancel --project {project_id} --run {run_id}")
 
@@ -207,23 +229,23 @@ def _build_why_diagnosis(
             reasons.append(
                 f"result was rejected by the planner: {acceptance_reason or '(no reason recorded)'}"
             )
-            actions.append(
-                f"retry with a fix: agentbus dispatch --project {project_id} --retry-of {run_id} --prompt-file <fix.md>"
-            )
+            actions.extend(close_cmds)
             actions.append(f"or resume this run manually: agentbus claim --project {project_id} --run {run_id} --agent <worker>")
         elif state == "succeeded":
-            actions.append("review commit/evidence and close out; no action is pending")
-            actions.append(f"accept: agentbus accept --project {project_id} --run {run_id}")
-            actions.append(
-                f"or reject: agentbus reject --project {project_id} --run {run_id} --reason \"<why>\""
-            )
+            actions.extend(close_cmds)
         else:
-            actions.append(
-                f"retry with a fix: agentbus dispatch --project {project_id} --retry-of {run_id} --prompt-file <fix.md>"
-            )
+            actions.extend(close_cmds)
             actions.append(f"or resume this run manually: agentbus claim --project {project_id} --run {run_id} --agent <worker>")
             actions.append(f"or abandon: agentbus cancel --project {project_id} --run {run_id}")
 
+    replies = [ev for ev in events if ev["kind"] == "planner_replied"]
+    if replies:
+        last_reply = replies[-1]
+        rdata = last_reply.get("data") or {}
+        reasons.append(
+            f"planner reply observed at {last_reply['time']} (source={rdata.get('source') or 'unknown'}): "
+            f"{rdata.get('summary') or '(no summary)'}"
+        )
     deduped_actions: list[str] = []
     for act in actions:
         if act not in deduped_actions:
@@ -296,6 +318,9 @@ def _cmd_why(args: argparse.Namespace) -> int:
                     "wake_dispatched_at": ob["wake_dispatched_at"],
                     "consume_due_at": ob["consume_due_at"],
                     "consumed_at": ob["consumed_at"],
+                    "wake_evidence": ob["wake_evidence"],
+                    "wake_evidence_strength": ob["wake_evidence_strength"],
+                    "wake_evidence_at": ob["wake_evidence_at"],
                     "paste_text": paste_text,
                 }
             )
@@ -360,11 +385,17 @@ def _cmd_why(args: argparse.Namespace) -> int:
                 f"alerted={str(derived['stalled_alerted']).lower()}"
             )
         if derived.get("wake_dispatched_at") or derived.get("consume_due_at") or derived.get("consumed_at"):
+            ev_text = derived.get("wake_evidence") or "-"
+            if derived.get("wake_evidence_unknown"):
+                ev_text += " (unknown: 迁移前无消费测量)"
             print(
                 f"wake_clocks: dispatched={_fmt_ts(derived.get('wake_dispatched_at'))} "
                 f"consume_due={_fmt_ts(derived.get('consume_due_at'))} "
-                f"consumed={_fmt_ts(derived.get('consumed_at'))}"
+                f"consumed={_fmt_ts(derived.get('consumed_at'))} "
+                f"evidence={ev_text} strength={derived.get('wake_evidence_strength') or '-'}"
             )
+        if derived.get("planner_may_be_closed"):
+            print(f"planner_may_be_closed: true (thread {derived.get('planner_thread_id') or '-'})")
         if derived["queue_expired"]:
             print("queue_deadline: EXPIRED (reaper will record TIMEOUT / queue_timeout)")
         print(
@@ -398,6 +429,8 @@ def _cmd_why(args: argparse.Namespace) -> int:
                 f"dispatched_at={_fmt_ts(ob.get('wake_dispatched_at'))}  "
                 f"consume_due_at={_fmt_ts(ob.get('consume_due_at'))}  "
                 f"consumed_at={_fmt_ts(ob.get('consumed_at'))}  "
+                f"evidence={ob.get('wake_evidence') or '-'}"
+                f"({ob.get('wake_evidence_strength') or '-'})  "
                 f"next_retry_at={_fmt_ts(ob['next_retry_at'])}  "
                 f"target={ob['target_agent']}:{ob['target_session_id']}"
             )

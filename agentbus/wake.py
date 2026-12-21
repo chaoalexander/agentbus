@@ -47,7 +47,7 @@ def format_wake_message(payload: dict[str, Any]) -> str:
         lines.append(f"notes: {payload['extra_notes']}")
     actions = payload.get("next_actions") or []
     if actions:
-        lines.append("next_action:")
+        lines.append("next_action (RUN exactly one of these commands to close the loop; prose-only replies do not clear WAITING_PLANNER):")
         for act in actions:
             lines.append(f"  - {act}")
     return "\n".join(lines)
@@ -112,29 +112,48 @@ def _recover_stale_sending(conn, ts: int, project_id: str) -> None:
 
 
 def _reconcile_wake_state_conn(conn, project_id: str, ts: int) -> dict[str, int]:
-    """Measure dispatched wakes locally and transition consumed / unconsumed."""
-    stats = {"consumed": 0, "unconsumed": 0}
+    """Measure dispatched wakes locally and transition consumed / consumed_weak / unconsumed."""
+    stats = {"consumed": 0, "consumed_weak": 0, "unconsumed": 0}
     rows = conn.execute(
-        "SELECT * FROM outbox WHERE status IN ('dispatched', 'unconsumed') ORDER BY id ASC"
+        "SELECT * FROM outbox WHERE status IN ('dispatched', 'unconsumed', 'consumed_weak') ORDER BY id ASC"
     ).fetchall()
     for ob in rows:
         meta = _dispatch_meta(ob)
-        ev = check_wake_consumption(
-            thread_id=ob["target_session_id"],
-            wake_id=ob["wake_id"],
-            dispatch_meta=meta,
-        )
-        if ev["consumed"]:
+        adapter_kind = str(meta.get("adapter_kind") or "codex-queue")
+        if adapter_kind == "dsh-host":
+            ev = dsh_host.check_turn_started(ob["target_session_id"], meta.get("host_baseline"))
+            strong = bool(ev.get("strong"))
+            weak = False
+            evidence = ev.get("evidence")
+            strength = "strong" if strong else None
+        else:
+            ev = check_wake_consumption(
+                thread_id=ob["target_session_id"],
+                wake_id=ob["wake_id"],
+                dispatch_meta=meta,
+            )
+            strong = bool(ev.get("strong"))
+            weak = bool(ev.get("weak"))
+            evidence = ev.get("evidence")
+            strength = ev.get("strength")
+        details = {
+            k: v
+            for k, v in ev.items()
+            if k not in ("strong", "weak", "strength", "evidence")
+        }
+
+        if strong:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 cur = conn.execute(
                     """
                     UPDATE outbox
                     SET status = 'consumed', consumed_at = ?, sent_at = COALESCE(sent_at, ?),
-                        sending_started_at = NULL
-                    WHERE id = ? AND status IN ('dispatched', 'unconsumed')
+                        wake_evidence = ?, wake_evidence_strength = 'strong', wake_evidence_at = ?,
+                        sending_started_at = NULL, last_error = COALESCE(last_error, NULL)
+                    WHERE id = ? AND status IN ('dispatched', 'unconsumed', 'consumed_weak')
                     """,
-                    (ts, ts, ob["id"]),
+                    (ts, ts, evidence, ts, ob["id"]),
                 )
                 if cur.rowcount == 1:
                     log_event(
@@ -146,10 +165,14 @@ def _reconcile_wake_state_conn(conn, project_id: str, ts: int) -> dict[str, int]
                         data={
                             "wake_id": ob["wake_id"],
                             "thread_id": ob["target_session_id"],
-                            "evidence": ev.get("evidence"),
+                            "adapter_kind": adapter_kind,
+                            "evidence": evidence,
+                            "strength": "strong",
+                            "previous_status": ob["status"],
                             "wake_dispatched_at": ob["wake_dispatched_at"],
                             "consume_due_at": ob["consume_due_at"],
                             "consumed_at": ts,
+                            **details,
                         },
                         ts=ts,
                     )
@@ -163,6 +186,54 @@ def _reconcile_wake_state_conn(conn, project_id: str, ts: int) -> dict[str, int]
                 raise
             continue
 
+        if weak:
+            if ob["status"] == "consumed_weak":
+                continue
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    """
+                    UPDATE outbox
+                    SET status = 'consumed_weak', consumed_at = NULL, next_retry_at = ?,
+                        wake_evidence = ?, wake_evidence_strength = 'weak', wake_evidence_at = ?,
+                        sending_started_at = NULL
+                    WHERE id = ? AND status IN ('dispatched', 'unconsumed')
+                    """,
+                    (ts, evidence, ts, ob["id"]),
+                )
+                if cur.rowcount == 1:
+                    log_event(
+                        conn,
+                        kind="wake_consumed_weak",
+                        run_id=ob["run_id"],
+                        attempt_id=ob["attempt_id"],
+                        actor="wake",
+                        data={
+                            "wake_id": ob["wake_id"],
+                            "thread_id": ob["target_session_id"],
+                            "adapter_kind": adapter_kind,
+                            "evidence": evidence,
+                            "strength": "weak",
+                            "previous_status": ob["status"],
+                            "wake_dispatched_at": ob["wake_dispatched_at"],
+                            "consume_due_at": ob["consume_due_at"],
+                            "wake_evidence_at": ts,
+                            **details,
+                        },
+                        ts=ts,
+                    )
+                    conn.execute("COMMIT")
+                    stats["consumed_weak"] += 1
+                else:
+                    conn.execute("ROLLBACK")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            continue
+
+        if ob["status"] == "consumed_weak":
+            continue
         due = ob["consume_due_at"]
         if ob["status"] == "dispatched" and due is not None and int(due) <= ts:
             retry_at = ts + UNCONSUMED_RETRY_S
@@ -203,12 +274,13 @@ def _reconcile_wake_state_conn(conn, project_id: str, ts: int) -> dict[str, int]
                     data={
                         "wake_id": ob["wake_id"],
                         "thread_id": ob["target_session_id"],
+                        "adapter_kind": adapter_kind,
                         "wake_dispatched_at": ob["wake_dispatched_at"],
                         "consume_due_at": due,
-                        "evidence": ev.get("evidence"),
-                        "queue_row_present_now": ev.get("queue_row_present_now"),
-                        "rollout_advanced": ev.get("rollout_advanced"),
+                        "evidence": evidence,
+                        "strength": strength,
                         "retry_at": retry_at,
+                        **details,
                     },
                     ts=ts,
                 )
@@ -257,13 +329,22 @@ def drain_outbox_for_project(
     mtime/size advanced). Otherwise it becomes unconsumed and stays retryable.
     """
     ts = int(time.time()) if now is None else now
-    stats = {"dispatched": 0, "consumed": 0, "unconsumed": 0, "retried": 0, "dead": 0, "manual": 0}
+    stats = {
+        "dispatched": 0,
+        "consumed": 0,
+        "consumed_weak": 0,
+        "unconsumed": 0,
+        "retried": 0,
+        "dead": 0,
+        "manual": 0,
+    }
 
     conn = connect_bus(project_id)
     try:
         _recover_stale_sending(conn, ts, project_id)
         rec = _reconcile_wake_state_conn(conn, project_id, ts)
         stats["consumed"] += rec["consumed"]
+        stats["consumed_weak"] += rec.get("consumed_weak", 0)
         stats["unconsumed"] += rec["unconsumed"]
 
         rows = conn.execute(
@@ -338,6 +419,7 @@ def drain_outbox_for_project(
 
             payload = json.loads(item["payload_json"])
             msg = format_wake_message(payload)
+            host_baseline: dict[str, Any] | None = None
             if adapter.kind == "codex-queue":
                 if item["target_agent"] not in codex_bin_cache:
                     codex_bin_cache[item["target_agent"]] = resolve_codex_bin(
@@ -364,6 +446,7 @@ def drain_outbox_for_project(
                     context=payload,
                 )
             elif adapter.kind == "dsh-host":
+                host_baseline = dsh_host.capture_baseline(item["target_session_id"])
                 host_res = dsh_host.send_prompt(item["target_session_id"], msg)
                 if not host_res.ok:
                     _mark_manual(
@@ -392,124 +475,106 @@ def drain_outbox_for_project(
 
             if result.ok:
                 resume_warning = result.resume_warning
+                due_at = ts + CONSUME_DUE_S
                 if adapter.kind == "codex-queue":
                     meta = finalize_dispatch_meta(
                         baseline or {},
                         thread_id=item["target_session_id"],
                         wake_id=item["wake_id"],
                     )
-                    due_at = ts + CONSUME_DUE_S
-                    conn.execute("BEGIN IMMEDIATE")
-                    try:
-                        cur = conn.execute(
-                            """
-                            UPDATE outbox
-                            SET status = 'dispatched',
-                                wake_dispatched_at = ?,
-                                consume_due_at = ?,
-                                consumed_at = NULL,
-                                dispatch_meta_json = ?,
-                                unconsumed_notified_at = NULL,
-                                sending_started_at = NULL,
-                                sent_at = NULL,
-                                next_retry_at = ?,
-                                last_error = ?
-                            WHERE id = ? AND status = 'sending'
-                            """,
-                            (
-                                ts,
-                                due_at,
-                                json.dumps(meta, ensure_ascii=False, sort_keys=True),
-                                due_at,
-                                resume_warning,
-                                oid,
-                            ),
-                        )
-                        if cur.rowcount == 1:
+                    meta["adapter_kind"] = "codex-queue"
+                    event_data: dict[str, Any] = {
+                        "wake_id": item["wake_id"],
+                        "event_type": item["event_type"],
+                        "attempts": int(item["attempts"]),
+                        "thread_id": item["target_session_id"],
+                        "adapter_kind": "codex-queue",
+                        "wake_dispatched_at": ts,
+                        "consume_due_at": due_at,
+                        "resume_warning": resume_warning,
+                        "queued_row_present_at_dispatch": meta.get("queued_row_present_at_dispatch"),
+                        "rollout_baseline": meta.get("rollout"),
+                    }
+                elif adapter.kind == "dsh-host":
+                    meta = {
+                        "adapter_kind": "dsh-host",
+                        "host_baseline": host_baseline,
+                        "host_accepted": True,
+                    }
+                    event_data = {
+                        "wake_id": item["wake_id"],
+                        "event_type": item["event_type"],
+                        "attempts": int(item["attempts"]),
+                        "thread_id": item["target_session_id"],
+                        "adapter_kind": "dsh-host",
+                        "dispatch_evidence": "host_accepted_not_consumed",
+                        "host_accepted": True,
+                        "host_baseline": host_baseline,
+                        "wake_dispatched_at": ts,
+                        "consume_due_at": due_at,
+                    }
+                else:
+                    meta = {"adapter_kind": adapter.kind}
+                    event_data = {
+                        "wake_id": item["wake_id"],
+                        "event_type": item["event_type"],
+                        "attempts": int(item["attempts"]),
+                        "thread_id": item["target_session_id"],
+                        "adapter_kind": adapter.kind,
+                        "wake_dispatched_at": ts,
+                        "consume_due_at": due_at,
+                    }
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    cur = conn.execute(
+                        """
+                        UPDATE outbox
+                        SET status = 'dispatched',
+                            wake_dispatched_at = ?,
+                            consume_due_at = ?,
+                            consumed_at = NULL,
+                            wake_evidence = NULL,
+                            wake_evidence_strength = NULL,
+                            wake_evidence_at = NULL,
+                            dispatch_meta_json = ?,
+                            unconsumed_notified_at = NULL,
+                            sending_started_at = NULL,
+                            sent_at = NULL,
+                            next_retry_at = ?,
+                            last_error = ?
+                        WHERE id = ? AND status = 'sending'
+                        """,
+                        (
+                            ts,
+                            due_at,
+                            json.dumps(meta, ensure_ascii=False, sort_keys=True),
+                            due_at,
+                            resume_warning,
+                            oid,
+                        ),
+                    )
+                    if cur.rowcount == 1:
+                        if adapter.kind == "codex-queue":
                             conn.execute(
                                 "UPDATE runs SET last_wake_warning = ?, last_wake_info = NULL, updated_at = ? WHERE run_id = ?",
                                 (resume_warning, ts, item["run_id"]),
                             )
-                            log_event(
-                                conn,
-                                kind="wake_dispatched",
-                                run_id=item["run_id"],
-                                attempt_id=item["attempt_id"],
-                                actor="wake",
-                                data={
-                                    "wake_id": item["wake_id"],
-                                    "event_type": item["event_type"],
-                                    "attempts": int(item["attempts"]),
-                                    "thread_id": item["target_session_id"],
-                                    "wake_dispatched_at": ts,
-                                    "consume_due_at": due_at,
-                                    "resume_warning": resume_warning,
-                                    "queued_row_present_at_dispatch": meta.get("queued_row_present_at_dispatch"),
-                                },
-                                ts=ts,
-                            )
-                        conn.execute("COMMIT")
-                    except Exception:
-                        if conn.in_transaction:
-                            conn.execute("ROLLBACK")
-                        raise
-                    if cur.rowcount == 1:
-                        stats["dispatched"] += 1
-                else:
-                    # Non-queue adapters (host prompt accepted): record clocks as consumed immediately.
-                    conn.execute("BEGIN IMMEDIATE")
-                    try:
-                        cur = conn.execute(
-                            """
-                            UPDATE outbox
-                            SET status = 'consumed',
-                                wake_dispatched_at = ?, consume_due_at = ?, consumed_at = ?,
-                                sent_at = ?, sending_started_at = NULL, last_error = NULL
-                            WHERE id = ? AND status = 'sending'
-                            """,
-                            (ts, ts, ts, ts, oid),
+                        log_event(
+                            conn,
+                            kind="wake_dispatched",
+                            run_id=item["run_id"],
+                            attempt_id=item["attempt_id"],
+                            actor="wake",
+                            data=event_data,
+                            ts=ts,
                         )
-                        if cur.rowcount == 1:
-                            log_event(
-                                conn,
-                                kind="wake_dispatched",
-                                run_id=item["run_id"],
-                                attempt_id=item["attempt_id"],
-                                actor="wake",
-                                data={
-                                    "wake_id": item["wake_id"],
-                                    "event_type": item["event_type"],
-                                    "attempts": int(item["attempts"]),
-                                    "thread_id": item["target_session_id"],
-                                    "wake_dispatched_at": ts,
-                                    "consume_due_at": ts,
-                                },
-                                ts=ts,
-                            )
-                            log_event(
-                                conn,
-                                kind="wake_consumed",
-                                run_id=item["run_id"],
-                                attempt_id=item["attempt_id"],
-                                actor="wake",
-                                data={
-                                    "wake_id": item["wake_id"],
-                                    "thread_id": item["target_session_id"],
-                                    "evidence": "host_accepted",
-                                    "wake_dispatched_at": ts,
-                                    "consume_due_at": ts,
-                                    "consumed_at": ts,
-                                },
-                                ts=ts,
-                            )
-                        conn.execute("COMMIT")
-                    except Exception:
-                        if conn.in_transaction:
-                            conn.execute("ROLLBACK")
-                        raise
-                    if cur.rowcount == 1:
-                        stats["dispatched"] += 1
-                        stats["consumed"] += 1
+                    conn.execute("COMMIT")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+                if cur.rowcount == 1:
+                    stats["dispatched"] += 1
             else:
                 _mark_failure(conn, item, result.error or "codex queue failed", ts, project_id, stats)
         return stats

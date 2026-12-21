@@ -418,6 +418,126 @@ def archive_session(
     return SendResult(False, res.kind, res.detail, session_id, diagnostics=res.diagnostics)
 
 
+def capture_baseline(
+    session_id: str, log: Callable[[str], None] = lambda _: None
+) -> dict[str, Any] | None:
+    """Snapshot the passive session/state cursor BEFORE a host wake prompt is sent."""
+    res = _call_rpc("session/state", {"request": {"sessionId": session_id}}, log)
+    if not res.ok:
+        return None
+    value = res.diagnostics.get("value") or {}
+    cursor = value.get("cursor") if isinstance(value, dict) else None
+    if not isinstance(cursor, int) or isinstance(cursor, bool):
+        return None
+    queue = value.get("queue")
+    return {
+        "session_id": session_id,
+        "cursor": cursor,
+        "running": bool(value.get("running")),
+        "active": bool(value.get("active")),
+        "queue_len": len(queue) if isinstance(queue, list) else 0,
+        "captured_at": int(time.time()),
+    }
+
+
+def check_turn_started(
+    session_id: str,
+    baseline: dict[str, Any] | None,
+    log: Callable[[str], None] = lambda _: None,
+) -> dict[str, Any]:
+    """
+    Host wake consumption evidence: a NEW `turn/start` durable log record after
+    the pre-dispatch session/state cursor. `session/prompt` returning accepted
+    is NOT consumption (provider failures can happen right after acceptance).
+    """
+    base: dict[str, Any] = {
+        "strong": False,
+        "weak": False,
+        "strength": None,
+        "evidence": "host_no_evidence",
+        "baseline_cursor": None,
+        "cursor_now": None,
+        "running": None,
+        "turn_start_seq": None,
+    }
+    baseline_cursor = None
+    if isinstance(baseline, dict) and isinstance(baseline.get("cursor"), int) and not isinstance(baseline.get("cursor"), bool):
+        baseline_cursor = int(baseline["cursor"])
+    base["baseline_cursor"] = baseline_cursor
+    if baseline_cursor is None:
+        base["evidence"] = "host_baseline_missing"
+        return base
+
+    state_res = _call_rpc("session/state", {"request": {"sessionId": session_id}}, log)
+    if not state_res.ok:
+        base["evidence"] = "host_state_failed"
+        base["detail"] = state_res.detail
+        return base
+    value = state_res.diagnostics.get("value") or {}
+    cursor_now = value.get("cursor") if isinstance(value, dict) else None
+    if not isinstance(cursor_now, int) or isinstance(cursor_now, bool):
+        base["evidence"] = "host_state_failed"
+        base["detail"] = "session/state returned no integer cursor"
+        return base
+    base["cursor_now"] = cursor_now
+    base["running"] = bool(value.get("running"))
+    if cursor_now <= baseline_cursor:
+        base["evidence"] = "host_no_turn"
+        return base
+
+    # Walk durable session events backwards from the current cursor looking for a
+    # turn/start committed AFTER the baseline cursor (equivalent to session/follow
+    # durable frames; session/events is the cold-safe unary reader).
+    before_seq: int | None = None
+    for _page in range(20):
+        req: dict[str, Any] = {
+            "address": {"kind": "session", "sessionId": session_id},
+            "throughSeq": cursor_now,
+            "maxMessages": 200,
+        }
+        if before_seq is not None:
+            req["beforeSeq"] = before_seq
+        ev_res = _call_rpc("session/events", {"request": req}, log)
+        if not ev_res.ok:
+            base["evidence"] = "host_events_failed"
+            base["detail"] = ev_res.detail
+            return base
+        ev_value = ev_res.diagnostics.get("value") or {}
+        records = ev_value.get("records") if isinstance(ev_value, dict) else None
+        if not isinstance(records, list):
+            break
+        turn_seqs: list[int] = []
+        min_seq: int | None = None
+        for rec in records:
+            if not isinstance(rec, dict) or rec.get("type") != "event":
+                continue
+            event = rec.get("event")
+            if not isinstance(event, dict):
+                continue
+            seq = event.get("seq")
+            if isinstance(seq, int) and not isinstance(seq, bool):
+                min_seq = seq if min_seq is None else min(min_seq, seq)
+            if (
+                event.get("type") == "turn/start"
+                and isinstance(seq, int)
+                and not isinstance(seq, bool)
+                and seq > baseline_cursor
+            ):
+                turn_seqs.append(seq)
+        if turn_seqs:
+            base["strong"] = True
+            base["strength"] = "strong"
+            base["evidence"] = "host_turn_started"
+            base["turn_start_seq"] = max(turn_seqs)
+            return base
+        has_more = bool(ev_value.get("hasMore")) if isinstance(ev_value, dict) else False
+        if not has_more or min_seq is None or min_seq <= baseline_cursor:
+            break
+        before_seq = min_seq
+    base["evidence"] = "host_no_turn_start"
+    return base
+
+
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(description="DSH host adapter self-test")

@@ -93,6 +93,22 @@ def derive_run_status(
             acc_data = loaded if isinstance(loaded, dict) else {}
         except (TypeError, json.JSONDecodeError):
             acc_data = {}
+    disp_ev = conn.execute(
+        "SELECT data_json FROM events WHERE run_id = ? AND kind = 'run_dispatched' ORDER BY id ASC LIMIT 1",
+        (run_id,),
+    ).fetchone()
+    disp_data: dict[str, Any] = {}
+    if disp_ev is not None:
+        try:
+            loaded_disp = json.loads(disp_ev["data_json"] or "{}")
+            disp_data = loaded_disp if isinstance(loaded_disp, dict) else {}
+        except (TypeError, json.JSONDecodeError):
+            disp_data = {}
+    planner_may_be_closed = bool(disp_data.get("planner_may_be_closed"))
+    planner_thread_id = disp_data.get("planner_thread_id") or (
+        run.get("caller_session_id") if run.get("caller_agent") == "codex" else None
+    )
+
     acceptance: str | None = None
     acceptance_reason: str | None = None
     acceptance_note: str | None = None
@@ -112,12 +128,17 @@ def derive_run_status(
     waiting_planner = False
     waiting_consume = False
     wake_unconsumed = False
+    consumed_weak = False
+    wake_evidence_unknown = False
     stalled = False
     stalled_alerted = False
     wake_delivered_at: int | None = None
     wake_dispatched_at: int | None = None
     consume_due_at: int | None = None
     consumed_at: int | None = None
+    wake_evidence: str | None = None
+    wake_evidence_strength: str | None = None
+    wake_evidence_at: int | None = None
     planner_due_at: int | None = None
     wake_id: str | None = None
     wake_thread_id: str | None = None
@@ -135,11 +156,29 @@ def derive_run_status(
             status = wake_row["status"]
             wake_id = wake_row["wake_id"]
             wake_thread_id = wake_row["target_session_id"]
-            if status in ("consumed", "sent"):
-                consumed_at = wake_row["consumed_at"] or wake_row["sent_at"]
+            row_evidence = wake_row["wake_evidence"] if "wake_evidence" in wake_row.keys() else None
+            row_strength = wake_row["wake_evidence_strength"] if "wake_evidence_strength" in wake_row.keys() else None
+            row_evidence_at = wake_row["wake_evidence_at"] if "wake_evidence_at" in wake_row.keys() else None
+            if status in ("consumed", "consumed_legacy_unknown", "sent"):
+                legacy_unknown = status in ("consumed_legacy_unknown", "sent") or row_strength == "unknown"
                 wake_dispatched_at = wake_row["wake_dispatched_at"] or wake_row["sent_at"]
                 consume_due_at = wake_row["consume_due_at"]
-                wake_delivered_at = consumed_at
+                if legacy_unknown:
+                    # Migrated pre-measurement row: keep the historical waiting view but never
+                    # pretend consumption was measured.
+                    wake_evidence_unknown = True
+                    wake_evidence = row_evidence or "legacy_sent_unmeasured"
+                    wake_evidence_strength = "unknown"
+                    wake_evidence_at = None
+                    consumed_at = None
+                    delivered_at = wake_row["sent_at"] or wake_row["consumed_at"] or run.get("updated_at")
+                    wake_delivered_at = int(delivered_at) if delivered_at is not None else None
+                else:
+                    consumed_at = wake_row["consumed_at"] or wake_row["sent_at"]
+                    wake_evidence = row_evidence or "rollout_advanced"
+                    wake_evidence_strength = row_strength or "strong"
+                    wake_evidence_at = row_evidence_at or consumed_at
+                    wake_delivered_at = consumed_at
                 consumed_ev = conn.execute(
                     "SELECT id FROM events WHERE run_id = ? AND attempt_id = ? AND kind = 'wake_consumed' "
                     "ORDER BY id DESC LIMIT 1",
@@ -163,9 +202,8 @@ def derive_run_status(
                 )
                 if not cleared_by_activity and not cleared_by_ack:
                     waiting_planner = True
-                    if consumed_at is None:
-                        consumed_at = int(run.get("updated_at") or 0)
-                    planner_due_at = int(consumed_at) + int(run["planner_grace_s"])
+                    base_ts = wake_delivered_at if wake_delivered_at is not None else int(run.get("updated_at") or 0)
+                    planner_due_at = int(base_ts) + int(run["planner_grace_s"])
                     stalled = ts >= planner_due_at
                     alert = conn.execute(
                         """
@@ -180,6 +218,9 @@ def derive_run_status(
                 wake_dispatched_at = wake_row["wake_dispatched_at"] or wake_row["sent_at"] or wake_row["created_at"]
                 consume_due_at = wake_row["consume_due_at"] or (int(wake_dispatched_at) + 90)
                 consumed_at = None
+                wake_evidence = row_evidence
+                wake_evidence_strength = row_strength
+                wake_evidence_at = row_evidence_at
                 if ts >= int(consume_due_at):
                     wake_unconsumed = True
                 else:
@@ -188,7 +229,18 @@ def derive_run_status(
                 wake_dispatched_at = wake_row["wake_dispatched_at"] or wake_row["sent_at"] or wake_row["created_at"]
                 consume_due_at = wake_row["consume_due_at"] or (int(wake_dispatched_at) + 90)
                 consumed_at = None
+                wake_evidence = row_evidence
+                wake_evidence_strength = row_strength
+                wake_evidence_at = row_evidence_at
                 wake_unconsumed = True
+            elif status == "consumed_weak":
+                wake_dispatched_at = wake_row["wake_dispatched_at"] or wake_row["sent_at"] or wake_row["created_at"]
+                consume_due_at = wake_row["consume_due_at"] or (int(wake_dispatched_at) + 90)
+                consumed_at = None
+                consumed_weak = True
+                wake_evidence = row_evidence or "queue_row_gone"
+                wake_evidence_strength = "weak"
+                wake_evidence_at = row_evidence_at
 
     queue_expired = bool(
         attempt is not None
@@ -206,8 +258,12 @@ def derive_run_status(
         flags.append("WAITING_PLANNER")
     elif wake_unconsumed:
         flags.append("WAKE_UNCONSUMED")
+    elif consumed_weak:
+        flags.append("WAKE_CONSUMED_WEAK")
     elif waiting_consume:
         flags.append("WAITING_CONSUME")
+    if planner_may_be_closed and (waiting_consume or wake_unconsumed or consumed_weak):
+        flags.append("PLANNER_MAY_BE_CLOSED")
     if queue_expired:
         flags.append("QUEUE_EXPIRED")
     if dead_out > 0:
@@ -222,6 +278,13 @@ def derive_run_status(
         "waiting_planner": waiting_planner,
         "waiting_consume": waiting_consume,
         "wake_unconsumed": wake_unconsumed,
+        "consumed_weak": consumed_weak,
+        "wake_evidence": wake_evidence,
+        "wake_evidence_strength": wake_evidence_strength,
+        "wake_evidence_at": wake_evidence_at,
+        "wake_evidence_unknown": wake_evidence_unknown,
+        "planner_may_be_closed": planner_may_be_closed,
+        "planner_thread_id": planner_thread_id,
         "stalled": stalled,
         "stalled_alerted": stalled_alerted,
         "wake_id": wake_id,

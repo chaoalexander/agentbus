@@ -112,6 +112,9 @@ CREATE TABLE IF NOT EXISTS outbox (
   consumed_at        INTEGER,
   dispatch_meta_json TEXT,
   unconsumed_notified_at INTEGER,
+  wake_evidence       TEXT,
+  wake_evidence_strength TEXT,
+  wake_evidence_at    INTEGER,
   UNIQUE(run_id, attempt_id, event_type)
 );
 
@@ -165,9 +168,13 @@ def _migrate_bus(conn: sqlite3.Connection) -> None:
             "consumed_at",
             "dispatch_meta_json",
             "unconsumed_notified_at",
+            "wake_evidence",
+            "wake_evidence_strength",
+            "wake_evidence_at",
         ):
             if col not in ob_cols:
-                conn.execute(f"ALTER TABLE outbox ADD COLUMN {col} {'TEXT' if col == 'dispatch_meta_json' else 'INTEGER'}")
+                col_type = "TEXT" if col in ("dispatch_meta_json", "wake_evidence", "wake_evidence_strength") else "INTEGER"
+                conn.execute(f"ALTER TABLE outbox ADD COLUMN {col} {col_type}")
 
         # Give pre-upgrade queued attempts a concrete deadline so nothing sits queued forever.
         conn.execute(
@@ -407,19 +414,75 @@ def _migrate_bus(conn: sqlite3.Connection) -> None:
             )
 
         # Legacy rows written before wake-consumption measurement: old `sent`
-        # rows are grandfathered as consumed so historical runs keep their view.
-        # New dispatches stay `dispatched` until local evidence proves consumption.
+        # rows are grandfathered as consumed_legacy_unknown. There was NO
+        # consumption measurement before migration, so consumed_at stays NULL
+        # and why explicitly marks the evidence as unknown / unmeasured.
         conn.execute(
             """
             UPDATE outbox
-            SET status = 'consumed',
+            SET status = 'consumed_legacy_unknown',
                 wake_dispatched_at = COALESCE(wake_dispatched_at, sent_at, created_at),
                 consume_due_at = COALESCE(consume_due_at, COALESCE(sent_at, created_at) + 90),
-                consumed_at = COALESCE(consumed_at, sent_at, created_at),
-                sent_at = COALESCE(sent_at, consumed_at, created_at)
+                consumed_at = NULL,
+                wake_evidence = COALESCE(wake_evidence, 'legacy_sent_unmeasured'),
+                wake_evidence_strength = COALESCE(wake_evidence_strength, 'unknown'),
+                wake_evidence_at = NULL,
+                sent_at = COALESCE(sent_at, created_at)
             WHERE status = 'sent'
             """
         )
+
+        # Repair rows migrated by earlier builds that lacked evidence columns:
+        # infer strength from the recorded wake_consumed event, or mark legacy
+        # sent rows as consumed_legacy_unknown. Never keep an unsupported
+        # `consumed` label for host_accepted / queue_row_gone / legacy sent.
+        consumed_unlabeled = conn.execute(
+            "SELECT * FROM outbox WHERE status = 'consumed' AND (wake_evidence IS NULL OR wake_evidence = '')"
+        ).fetchall()
+        for ob in consumed_unlabeled:
+            ev = conn.execute(
+                "SELECT data_json FROM events WHERE run_id = ? AND attempt_id = ? AND kind = 'wake_consumed' "
+                "AND data_json LIKE ? ORDER BY id DESC LIMIT 1",
+                (ob["run_id"], ob["attempt_id"], f'%{ob["wake_id"]}%'),
+            ).fetchone()
+            evidence = None
+            if ev is not None:
+                try:
+                    evidence = (json.loads(ev["data_json"] or "{}") or {}).get("evidence")
+                except (TypeError, ValueError):
+                    evidence = None
+            if evidence == "rollout_advanced":
+                conn.execute(
+                    "UPDATE outbox SET wake_evidence = 'rollout_advanced', wake_evidence_strength = 'strong', "
+                    "wake_evidence_at = COALESCE(wake_evidence_at, consumed_at) WHERE id = ?",
+                    (ob["id"],),
+                )
+            elif evidence == "queue_row_gone":
+                conn.execute(
+                    "UPDATE outbox SET status = 'consumed_weak', consumed_at = NULL, "
+                    "wake_evidence = 'queue_row_gone', wake_evidence_strength = 'weak', "
+                    "wake_evidence_at = COALESCE(wake_evidence_at, consumed_at, wake_dispatched_at) WHERE id = ?",
+                    (ob["id"],),
+                )
+            elif evidence == "host_accepted":
+                # `accepted: true` is not proof a turn started; re-measure from dispatch.
+                conn.execute(
+                    "UPDATE outbox SET status = 'dispatched', consumed_at = NULL, wake_evidence = NULL, "
+                    "wake_evidence_strength = NULL, wake_evidence_at = NULL, "
+                    "next_retry_at = COALESCE(consume_due_at, next_retry_at) WHERE id = ?",
+                    (ob["id"],),
+                )
+            else:
+                has_legacy_sent = conn.execute(
+                    "SELECT 1 FROM events WHERE run_id = ? AND attempt_id = ? AND kind = 'outbox_sent' "
+                    "AND data_json LIKE ? LIMIT 1",
+                    (ob["run_id"], ob["attempt_id"], f'%{ob["wake_id"]}%'),
+                ).fetchone()
+                conn.execute(
+                    "UPDATE outbox SET status = 'consumed_legacy_unknown', consumed_at = NULL, "
+                    "wake_evidence = ?, wake_evidence_strength = 'unknown', wake_evidence_at = NULL WHERE id = ?",
+                    ("legacy_sent_unmeasured" if has_legacy_sent else "unmeasured_before_evidence_tracking", ob["id"]),
+                )
 
         # WAITING_PLANNER/STALLED are derived now; clear stale v0 denormalized fields once.
         conn.execute(
@@ -482,6 +545,15 @@ def next_run_id(conn: sqlite3.Connection, project_id: str) -> str:
     return f"{project_id}-{seq:04d}"
 
 
+def planner_close_actions(project_id: str, run_id: str) -> list[str]:
+    """The three executable commands every ACTION_REQUIRED wake ends with."""
+    return [
+        f'agentbus accept --project {project_id} --run {run_id} --note "<what you verified>"',
+        f'agentbus reject --project {project_id} --run {run_id} --reason "<why it is rejected>"',
+        f"agentbus dispatch --project {project_id} --retry-of {run_id} --prompt-file <fix.md>",
+    ]
+
+
 def build_wake_payload(
     *,
     wake_id: str,
@@ -498,19 +570,10 @@ def build_wake_payload(
 ) -> dict[str, Any]:
     run_id = run_row["run_id"]
     attempt_id = attempt_row["attempt_id"]
-    target_agent = run_row["target_agent"]
-    next_actions = []
-    if status == "succeeded":
-        next_actions.append(f"review commit/evidence and close out (project: {project_id})")
-    else:
-        next_actions.append(
-            f"retry with fix: agentbus dispatch --project {project_id} --retry-of {run_id} --prompt-file <fix.md>"
-        )
-        next_actions.append(
-            f"manual resume same run: agentbus claim --project {project_id} --run {run_id} --agent {target_agent}"
-        )
-        next_actions.append(f"inspect timeline: agentbus why --project {project_id} {run_id}")
-        next_actions.append(f"abandon run: agentbus cancel --project {project_id} --run {run_id}")
+    # Every wake template (success / failure / gate_failed / timeout / etc.)
+    # ends with the same three executable close-out commands. Prose-only
+    # replies used to leave WAITING_PLANNER uncleared and trigger false STALLED.
+    next_actions = planner_close_actions(project_id, run_id)
 
     return {
         "kind": "ACTION_REQUIRED",

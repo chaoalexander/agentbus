@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import shlex
 import sys
 import time
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ..adapters import dsh_host
+from ..adapters.codex import codex_desktop_window_count
 from ..adapters.dsh import build_dsh_prompt, spawn_dsh_wrapper_detached
 from ..config import project_logs_dir, project_prompts_dir, write_private_file
 from ..events import derive_run_status, log_event
@@ -21,6 +23,24 @@ from ..reaper import kickstart_reaper
 from ..registry import resolve_project
 from ..store import connect_bus, make_attempt_token, next_run_id
 from ..wake import drain_outbox_for_project
+
+
+def _planner_window_notice(caller_agent: str, caller_session_id: str) -> tuple[bool, int | None, str | None]:
+    """Best-effort pre-dispatch hint: no open Codex Desktop window -> wake may sit queued."""
+    if caller_agent != "codex" or os.environ.get("AGENTBUS_DISABLE_WINDOW_CHECK") == "1":
+        return False, None, None
+    try:
+        count = codex_desktop_window_count()
+    except Exception:
+        count = None
+    if count == 0:
+        notice = (
+            f"planner_may_be_closed: no open Codex desktop window detected; "
+            f"回唤会停在队列直到你打开 thread {caller_session_id} "
+            "(the wake stays queued until that thread is opened)"
+        )
+        return True, count, notice
+    return False, count, None
 
 
 def _host_match_notice(match: dict[str, Any] | None) -> str | None:
@@ -58,6 +78,12 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         check_live_codex=True,
     )
     mode = plan.dispatch_mode
+    planner_may_be_closed, window_count, window_notice = _planner_window_notice(
+        plan.caller_agent, plan.caller_session_id
+    )
+    extra_warnings = [window_notice] if window_notice else []
+    if window_notice:
+        print(f"[agentbus] {window_notice}", file=sys.stderr)
 
     if args.dry_run:
         dry: dict[str, Any] = {
@@ -68,7 +94,9 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "requested_mode": plan.requested_mode,
             "dispatch_mode": plan.dispatch_mode,
             "degraded": plan.degraded,
-            "warnings": list(plan.warnings),
+            "warnings": list(plan.warnings) + extra_warnings,
+            "planner_may_be_closed": planner_may_be_closed,
+            "planner_window_count": window_count,
             "caller": f"{plan.caller_agent}:{plan.caller_session_id}",
             "lease_s": plan.lease_s,
             "queue_timeout_s": plan.queue_timeout_s,
@@ -274,6 +302,9 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                     "degraded": plan.degraded,
                     "target_session_id": host_session if mode == "host" else None,
                     "host_session_dedicated": bool(mode == "host" and host_dedicated),
+                    "planner_may_be_closed": planner_may_be_closed,
+                    "planner_thread_id": plan.caller_session_id if plan.caller_agent == "codex" else None,
+                    "planner_window_count": window_count,
                 },
                 ts=now,
             )
@@ -478,8 +509,11 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         "verify_cmd": plan.verify_cmd,
         "state": "running" if mode == "host" else "queued",
     }
-    if plan.warnings:
-        out["warnings"] = list(plan.warnings)
+    if plan.warnings or extra_warnings:
+        out["warnings"] = list(plan.warnings) + extra_warnings
+    if planner_may_be_closed:
+        out["planner_may_be_closed"] = True
+    out["planner_window_count"] = window_count
     if mode == "spawn":
         out["spawn_wrapper_pid"] = spawn_wrapper_pid
         out["permission_mode"] = plan.permission_mode

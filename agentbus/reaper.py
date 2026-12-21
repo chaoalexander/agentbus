@@ -333,6 +333,7 @@ def reap_project(proj: ProjectRecord, *, now: int | None = None, spawn_workers: 
         "respawned_queued": 0,
         "wake_dispatched": 0,
         "wake_consumed": 0,
+        "wake_consumed_weak": 0,
         "wake_unconsumed": 0,
         "outbox_dead": 0,
         "stalled_alerts": 0,
@@ -781,6 +782,7 @@ def reap_project(proj: ProjectRecord, *, now: int | None = None, spawn_workers: 
         out_stats = drain_outbox_for_project(proj.project_id, proj.config.get("codex_bin"), now=ts)
         stats["wake_dispatched"] += out_stats["dispatched"]
         stats["wake_consumed"] += out_stats["consumed"]
+        stats["wake_consumed_weak"] += out_stats.get("consumed_weak", 0)
         stats["wake_unconsumed"] += out_stats["unconsumed"]
         stats["outbox_dead"] += out_stats["dead"]
         return stats

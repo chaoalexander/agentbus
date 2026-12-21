@@ -3,12 +3,12 @@ from __future__ import annotations
 import argparse
 
 from . import __version__
-from .commands import accept, cancel, claim, demo, dispatch, doctor, done, init, internal, ls, reject, why
+from .commands import accept, cancel, claim, demo, dispatch, doctor, done, init, internal, ls, planner_replied, reject, why
 from .explain import _print_json
 from .preflight import PreflightError
 from .registry import ProjectError
 
-COMMAND_MODULES = (init, dispatch, claim, done, ls, cancel, why, accept, reject, doctor, demo, internal)
+COMMAND_MODULES = (init, dispatch, claim, done, ls, cancel, why, accept, reject, planner_replied, doctor, demo, internal)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -20,7 +20,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(
         dest="command",
         required=True,
-        metavar="{init,dispatch,claim,done,ls,cancel,why,accept,reject,doctor,demo}",
+        metavar="{init,dispatch,claim,done,ls,cancel,why,accept,reject,planner-replied,doctor,demo}",
     )
     for module in COMMAND_MODULES:
         module.register(sub)
