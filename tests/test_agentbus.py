@@ -2967,13 +2967,17 @@ kind = "dsh-host"
             def __init__(self, rc, out="", err=""):
                 self.returncode, self.stdout, self.stderr = rc, out, err
 
-        with mock.patch.object(codex_mod.subprocess, "run", return_value=_R(0, "3\n")):
+        with mock.patch.object(codex_mod.sys, "platform", "darwin"), mock.patch.object(
+            codex_mod.subprocess, "run", return_value=_R(0, "3\n")
+        ):
             self.assertEqual(codex_mod.codex_desktop_window_count(), 3)
-        with mock.patch.object(
+        with mock.patch.object(codex_mod.sys, "platform", "darwin"), mock.patch.object(
             codex_mod.subprocess, "run", return_value=_R(1, "", "execution error: Can’t get process \"ChatGPT\". (-1728)")
         ):
             self.assertEqual(codex_mod.codex_desktop_window_count(), 0)
-        with mock.patch.object(codex_mod.subprocess, "run", return_value=_R(1, "", "other error")):
+        with mock.patch.object(codex_mod.sys, "platform", "darwin"), mock.patch.object(
+            codex_mod.subprocess, "run", return_value=_R(1, "", "other error")
+        ):
             self.assertIsNone(codex_mod.codex_desktop_window_count())
         with mock.patch.object(codex_mod.sys, "platform", "linux"):
             self.assertIsNone(codex_mod.codex_desktop_window_count())
