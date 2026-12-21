@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from ..config import DEFAULT_DSH_CANDIDATES, ensure_private_dir, project_logs_dir, write_private_file
+from ..events import TERMINAL_ATTEMPT_STATES, log_event
 from ..gitinfo import snapshot_git
-from ..store import TERMINAL_ATTEMPT_STATES, connect_bus, enqueue_wake_in_tx
+from ..store import connect_bus, enqueue_wake_in_tx
 
 # Only exact, structured JSON reason.error.code matches are classified specifically.
 # Everything else (including free-form error messages or stderr noise) stays "unknown"
@@ -216,6 +217,8 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
                 failure_class="unknown",
                 retryable=False,
                 summary=f"dsh binary not found at spawn time ({'; '.join(notes)})",
+                actor="dsh",
+                cause="dsh_bin_missing",
                 now=now,
             )
             conn.execute("COMMIT")
@@ -285,6 +288,7 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
         write_private_file(cmd_path, json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
 
         lease_until = now + int(run_row["lease_s"])
+        claimed_ns = time.time_ns()
         conn.execute("BEGIN IMMEDIATE")
         cur = conn.execute(
             """
@@ -296,8 +300,9 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
                 stdout_path = ?,
                 stderr_path = ?,
                 started_at = ?,
-                lease_until = ?
-            WHERE attempt_id = ? AND status IN ('queued', 'running') AND wake_enqueued = 0
+                lease_until = ?,
+                claimed_at_ns = ?
+            WHERE attempt_id = ? AND status = 'queued' AND wake_enqueued = 0
             """,
             (
                 start_snap.head_sha,
@@ -307,6 +312,7 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
                 str(stderr_path),
                 now,
                 lease_until,
+                claimed_ns,
                 attempt_id,
             ),
         )
@@ -314,12 +320,36 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
             conn.execute("ROLLBACK")
             return 0
         conn.execute("UPDATE runs SET state = 'running', updated_at = ? WHERE run_id = ?", (now, run_row["run_id"]))
+        log_event(
+            conn,
+            kind="attempt_started",
+            run_id=run_row["run_id"],
+            attempt_id=attempt_id,
+            actor=attempt["worker_agent"] or "dsh",
+            data={
+                "attempt_no": attempt["attempt_no"],
+                "worker_agent": attempt["worker_agent"],
+                "via": "spawn",
+                "lease_until": lease_until,
+                "start_head_sha": start_snap.head_sha,
+                "start_dirty_count": start_snap.dirty_count,
+            },
+            ts=now,
+        )
         conn.execute("COMMIT")
+
+        # A cancel or forced claim can land between the CAS above and Popen.
+        pre_spawn = conn.execute(
+            "SELECT status, wake_enqueued FROM attempts WHERE attempt_id = ?", (attempt_id,)
+        ).fetchone()
+        if pre_spawn is None or pre_spawn["status"] != "running" or pre_spawn["wake_enqueued"]:
+            return 0
 
         out_fd = os.open(str(stdout_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         err_fd = os.open(str(stderr_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         returncode = -1
         spawn_exc: str | None = None
+        aborted_after_spawn = False
         try:
             with os.fdopen(out_fd, "wb") as out_f, os.fdopen(err_fd, "wb") as err_f:
                 env = os.environ.copy()
@@ -333,16 +363,56 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
                     stderr=err_f,
                     start_new_session=True,
                 )
-                conn.execute("UPDATE attempts SET worker_pid = ? WHERE attempt_id = ?", (proc.pid, attempt_id))
-                assert proc.stdin is not None
-                try:
-                    proc.stdin.write(full_prompt.encode("utf-8"))
-                    proc.stdin.close()
-                except BrokenPipeError:
-                    pass
-                returncode = proc.wait()
+                curp = conn.execute(
+                    "UPDATE attempts SET worker_pid = ? WHERE attempt_id = ? AND status = 'running' AND wake_enqueued = 0",
+                    (proc.pid, attempt_id),
+                )
+                if curp.rowcount != 1:
+                    # Cancelled / superseded / timed out while the process was starting:
+                    # do not feed the prompt; kill the just-spawned process group.
+                    aborted_after_spawn = True
+                    aborted_state = conn.execute(
+                        "SELECT status, wake_enqueued FROM attempts WHERE attempt_id = ?", (attempt_id,)
+                    ).fetchone()
+                    log_event(
+                        conn,
+                        kind="spawn_process_aborted",
+                        run_id=run_row["run_id"],
+                        attempt_id=attempt_id,
+                        actor="dsh",
+                        data={
+                            "worker_pid": proc.pid,
+                            "status": aborted_state["status"] if aborted_state else None,
+                            "wake_enqueued": bool(aborted_state["wake_enqueued"]) if aborted_state else None,
+                        },
+                        ts=now,
+                    )
+                    kill_process_group(proc.pid)
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+                else:
+                    log_event(
+                        conn,
+                        kind="spawn_process_started",
+                        run_id=run_row["run_id"],
+                        attempt_id=attempt_id,
+                        actor="dsh",
+                        data={"worker_pid": proc.pid, "profile": profile, "permission_mode": perm_mode, "approval_policy": approval_policy},
+                        ts=now,
+                    )
+                    assert proc.stdin is not None
+                    try:
+                        proc.stdin.write(full_prompt.encode("utf-8"))
+                        proc.stdin.close()
+                    except BrokenPipeError:
+                        pass
+                    returncode = proc.wait()
         except Exception as exc:
             spawn_exc = str(exc)
+        if aborted_after_spawn:
+            return 0
 
         end_snap = snapshot_git(work_dir)
         stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace") if stdout_path.exists() else ""
@@ -353,7 +423,7 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
             SET end_head_sha = ?,
                 end_dirty_count = ?,
                 worker_session_id = COALESCE(?, worker_session_id)
-            WHERE attempt_id = ?
+            WHERE attempt_id = ? AND wake_enqueued = 0
             """,
             (end_snap.head_sha, end_snap.dirty_count, parsed.get("session_id"), attempt_id),
         )
@@ -388,6 +458,8 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
                 summary=summary,
                 evidence_path=str(stdout_path),
                 extra_notes=extra_notes,
+                actor="dsh",
+                cause="spawn_launch_failed" if spawn_exc is not None else "spawn_wrapper_exit",
             )
             conn.execute("COMMIT")
 

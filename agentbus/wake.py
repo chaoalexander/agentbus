@@ -5,6 +5,7 @@ import time
 from typing import Any
 
 from .adapters.codex import resolve_codex_bin, send_queue_message
+from .events import log_event
 from .notify import notify
 from .store import connect_bus
 
@@ -44,6 +45,49 @@ def _backoff_s(attempts: int) -> int:
     return min(300, 10 * (2 ** max(0, attempts - 1)))
 
 
+def _recover_stale_sending(conn, ts: int, project_id: str) -> None:
+    stale_cutoff = ts - STALE_SENDING_S
+    stale_rows = conn.execute(
+        """
+        SELECT * FROM outbox
+        WHERE status = 'sending' AND sending_started_at IS NOT NULL AND sending_started_at <= ?
+        """,
+        (stale_cutoff,),
+    ).fetchall()
+    if not stale_rows:
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for ob in stale_rows:
+            cur = conn.execute(
+                """
+                UPDATE outbox
+                SET status = 'pending', next_retry_at = ?, sending_started_at = NULL
+                WHERE id = ? AND status = 'sending'
+                """,
+                (ts, ob["id"]),
+            )
+            if cur.rowcount == 1:
+                log_event(
+                    conn,
+                    kind="outbox_recovered",
+                    run_id=ob["run_id"],
+                    attempt_id=ob["attempt_id"],
+                    actor="wake",
+                    data={
+                        "wake_id": ob["wake_id"],
+                        "sending_started_at": ob["sending_started_at"],
+                        "stale_after_s": STALE_SENDING_S,
+                    },
+                    ts=ts,
+                )
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
 def drain_outbox_for_project(
     project_id: str,
     codex_bin_cfg: str | None = None,
@@ -61,14 +105,7 @@ def drain_outbox_for_project(
     conn = connect_bus(project_id)
     try:
         # Recover rows stuck in 'sending' if a previous sender crashed mid-delivery.
-        conn.execute(
-            """
-            UPDATE outbox
-            SET status = 'pending', next_retry_at = ?, sending_started_at = NULL
-            WHERE status = 'sending' AND sending_started_at IS NOT NULL AND sending_started_at <= ?
-            """,
-            (ts, ts - STALE_SENDING_S),
-        )
+        _recover_stale_sending(conn, ts, project_id)
 
         rows = conn.execute(
             """
@@ -122,35 +159,54 @@ def drain_outbox_for_project(
                 cwd=item["target_cwd"],
             )
             if result.ok:
-                run_row = conn.execute(
-                    "SELECT planner_grace_s FROM runs WHERE run_id = ?", (item["run_id"],)
-                ).fetchone()
-                grace = int(run_row["planner_grace_s"]) if run_row else 600
                 conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "UPDATE outbox SET status = 'sent', sent_at = ?, sending_started_at = NULL, last_error = ? WHERE id = ?",
-                    (ts, result.resume_warning, oid),
-                )
-                conn.execute(
-                    """
-                    UPDATE runs
-                    SET waiting_planner = 1,
-                        planner_due_at = ?,
-                        planner_notified = 0,
-                        last_wake_warning = ?,
-                        updated_at = ?
-                    WHERE run_id = ?
-                    """,
-                    (ts + grace, result.resume_warning, ts, item["run_id"]),
-                )
-                conn.execute("COMMIT")
-                stats["sent"] += 1
-                if result.resume_warning:
-                    stats["warned"] += 1
-                    notify(
-                        f"agentbus [{project_id}] wake warning",
-                        f"{item['run_id']}: queued to codex but resume warned ({result.resume_warning[:120]})",
+                try:
+                    cur = conn.execute(
+                        """
+                        UPDATE outbox
+                        SET status = 'sent', sent_at = ?, sending_started_at = NULL, last_error = ?
+                        WHERE id = ? AND status = 'sending'
+                        """,
+                        (ts, result.resume_warning, oid),
                     )
+                    if cur.rowcount == 1:
+                        conn.execute(
+                            """
+                            UPDATE runs
+                            SET last_wake_warning = ?, updated_at = ?
+                            WHERE run_id = ?
+                            """,
+                            (result.resume_warning, ts, item["run_id"]),
+                        )
+                        log_event(
+                            conn,
+                            kind="outbox_sent",
+                            run_id=item["run_id"],
+                            attempt_id=item["attempt_id"],
+                            actor="wake",
+                            data={
+                                "wake_id": item["wake_id"],
+                                "event_type": item["event_type"],
+                                "attempts": int(item["attempts"]),
+                                "resume_warning": result.resume_warning,
+                                "target_agent": item["target_agent"],
+                                "target_session_id": item["target_session_id"],
+                            },
+                            ts=ts,
+                        )
+                    conn.execute("COMMIT")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+                if cur.rowcount == 1:
+                    stats["sent"] += 1
+                    if result.resume_warning:
+                        stats["warned"] += 1
+                        notify(
+                            f"agentbus [{project_id}] wake warning",
+                            f"{item['run_id']}: queued to codex but resume warned ({result.resume_warning[:120]})",
+                        )
             else:
                 _mark_failure(conn, item, result.error or "codex queue failed", ts, project_id, stats)
         return stats
@@ -159,20 +215,74 @@ def drain_outbox_for_project(
 
 
 def _mark_failure(conn, item, error_text: str, ts: int, project_id: str, stats: dict[str, int]) -> None:
-    if item["attempts"] >= item["max_attempts"]:
-        conn.execute(
-            "UPDATE outbox SET status = 'dead', sending_started_at = NULL, last_error = ? WHERE id = ?",
-            (error_text[:500], item["id"]),
-        )
-        stats["dead"] += 1
+    dead = False
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        fresh = conn.execute(
+            "SELECT attempts, max_attempts, status FROM outbox WHERE id = ?", (item["id"],)
+        ).fetchone()
+        if fresh is None or fresh["status"] != "sending":
+            conn.execute("ROLLBACK")
+            return
+        attempts = int(fresh["attempts"])
+        max_attempts = int(fresh["max_attempts"])
+        if attempts >= max_attempts:
+            conn.execute(
+                "UPDATE outbox SET status = 'dead', sending_started_at = NULL, last_error = ? WHERE id = ?",
+                (error_text[:500], item["id"]),
+            )
+            log_event(
+                conn,
+                kind="outbox_dead",
+                run_id=item["run_id"],
+                attempt_id=item["attempt_id"],
+                actor="wake",
+                data={
+                    "wake_id": item["wake_id"],
+                    "event_type": item["event_type"],
+                    "attempts": attempts,
+                    "max_attempts": max_attempts,
+                    "last_error": error_text[:500],
+                },
+                ts=ts,
+            )
+            conn.execute("COMMIT")
+            stats["dead"] += 1
+            dead = True
+        else:
+            nxt = ts + _backoff_s(attempts)
+            conn.execute(
+                """
+                UPDATE outbox
+                SET status = 'pending', sending_started_at = NULL, next_retry_at = ?, last_error = ?
+                WHERE id = ?
+                """,
+                (nxt, error_text[:500], item["id"]),
+            )
+            log_event(
+                conn,
+                kind="outbox_retry",
+                run_id=item["run_id"],
+                attempt_id=item["attempt_id"],
+                actor="wake",
+                data={
+                    "wake_id": item["wake_id"],
+                    "event_type": item["event_type"],
+                    "attempts": attempts,
+                    "max_attempts": max_attempts,
+                    "error": error_text[:500],
+                    "next_retry_at": nxt,
+                },
+                ts=ts,
+            )
+            conn.execute("COMMIT")
+            stats["retried"] += 1
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    if dead:
         notify(
             f"agentbus [{project_id}] WAKE FAILED",
-            f"{item['run_id']}/{item['attempt_id']}: outbox dead after {item['attempts']} tries ({error_text[:100]})",
+            f"{item['run_id']}/{item['attempt_id']}: outbox dead after {fresh['attempts']} tries ({error_text[:100]})",
         )
-    else:
-        nxt = ts + _backoff_s(item["attempts"])
-        conn.execute(
-            "UPDATE outbox SET status = 'pending', sending_started_at = NULL, next_retry_at = ?, last_error = ? WHERE id = ?",
-            (nxt, error_text[:500], item["id"]),
-        )
-        stats["retried"] += 1

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -13,9 +14,104 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
+from agentbus.events import log_event  # noqa: E402
 from agentbus.reaper import reap_project  # noqa: E402
 from agentbus.registry import get_project  # noqa: E402
-from agentbus.store import connect_bus  # noqa: E402
+from agentbus.store import connect_bus, enqueue_wake_in_tx  # noqa: E402
+from agentbus.verify import is_pid_alive  # noqa: E402
+
+V0_BUS_SCHEMA = """
+CREATE TABLE counters (
+  name  TEXT PRIMARY KEY,
+  value INTEGER NOT NULL
+);
+CREATE TABLE runs (
+  run_id            TEXT PRIMARY KEY,
+  project_id        TEXT NOT NULL,
+  caller_agent      TEXT NOT NULL,
+  caller_session_id TEXT NOT NULL,
+  caller_cwd        TEXT,
+  target_agent      TEXT NOT NULL,
+  target_profile    TEXT,
+  target_model      TEXT,
+  dsh_session_id    TEXT,
+  permission_mode   TEXT,
+  approval_policy   TEXT,
+  prompt_path       TEXT NOT NULL,
+  verify_cmd        TEXT,
+  verify_timeout_s  INTEGER NOT NULL DEFAULT 600,
+  lease_s           INTEGER NOT NULL DEFAULT 1800,
+  planner_grace_s   INTEGER NOT NULL DEFAULT 600,
+  max_auto_retries  INTEGER NOT NULL DEFAULT 1,
+  auto_retries_used INTEGER NOT NULL DEFAULT 0,
+  state             TEXT NOT NULL,
+  active_attempt_id TEXT,
+  waiting_planner   INTEGER NOT NULL DEFAULT 0,
+  planner_due_at    INTEGER,
+  planner_notified  INTEGER NOT NULL DEFAULT 0,
+  last_wake_warning TEXT,
+  parent_run_id     TEXT,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL
+);
+CREATE TABLE attempts (
+  attempt_id        TEXT PRIMARY KEY,
+  attempt_token     TEXT NOT NULL UNIQUE,
+  run_id            TEXT NOT NULL REFERENCES runs(run_id),
+  attempt_no        INTEGER NOT NULL,
+  dispatch_mode     TEXT NOT NULL,
+  worker_agent      TEXT NOT NULL,
+  worker_session_id TEXT,
+  worker_pid        INTEGER,
+  start_head_sha    TEXT,
+  start_dirty_count INTEGER,
+  end_head_sha      TEXT,
+  end_dirty_count   INTEGER,
+  verify_started    INTEGER NOT NULL DEFAULT 0,
+  verify_pid        INTEGER,
+  verify_due_at     INTEGER,
+  verify_exit_code  INTEGER,
+  lease_until       INTEGER,
+  status            TEXT NOT NULL,
+  failure_class     TEXT,
+  retryable         INTEGER NOT NULL DEFAULT 0,
+  commit_sha        TEXT,
+  summary           TEXT,
+  evidence_path     TEXT,
+  cmd_path          TEXT,
+  stdout_path       TEXT,
+  stderr_path       TEXT,
+  verify_log_path   TEXT,
+  wake_enqueued     INTEGER NOT NULL DEFAULT 0,
+  started_at        INTEGER,
+  finished_at       INTEGER,
+  UNIQUE(run_id, attempt_no)
+);
+CREATE TABLE outbox (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  wake_id            TEXT NOT NULL UNIQUE,
+  run_id             TEXT NOT NULL REFERENCES runs(run_id),
+  attempt_id         TEXT NOT NULL REFERENCES attempts(attempt_id),
+  event_type         TEXT NOT NULL,
+  target_agent       TEXT NOT NULL,
+  target_session_id  TEXT NOT NULL,
+  target_cwd         TEXT,
+  payload_json       TEXT NOT NULL,
+  status             TEXT NOT NULL DEFAULT 'pending',
+  attempts           INTEGER NOT NULL DEFAULT 0,
+  max_attempts       INTEGER NOT NULL DEFAULT 5,
+  next_retry_at      INTEGER NOT NULL,
+  sending_started_at INTEGER,
+  last_error         TEXT,
+  created_at         INTEGER NOT NULL,
+  sent_at            INTEGER,
+  UNIQUE(run_id, attempt_id, event_type)
+);
+CREATE INDEX idx_attempts_status_lease ON attempts(status, lease_until);
+CREATE INDEX idx_attempts_run ON attempts(run_id);
+CREATE INDEX idx_outbox_status_retry ON outbox(status, next_retry_at);
+CREATE INDEX idx_runs_waiting ON runs(waiting_planner, planner_due_at);
+"""
 
 
 def _make_exec(path: Path, body: str) -> Path:
@@ -70,9 +166,19 @@ if args and args[0] == "queue":
     mode = pathlib.Path({str(self.codex_mode_file)!r}).read_text().strip()
     thread = args[args.index("--thread") + 1] if "--thread" in args else None
     msg = args[args.index("--message") + 1] if "--message" in args else None
+    if mode == "kill_parent":
+        import os, signal
+        os.kill(os.getppid(), signal.SIGKILL)
+        time.sleep(0.2)
+        raise SystemExit(9)
     rec = {{"args": args, "thread": thread, "message": msg, "mode": mode}}
     with open({str(self.wake_log)!r}, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec) + "\\n")
+    if mode == "kill_after_log":
+        import os, signal
+        os.kill(os.getppid(), signal.SIGKILL)
+        time.sleep(0.2)
+        raise SystemExit(9)
     if mode == "fail":
         print("simulated queue error", file=sys.stderr)
         raise SystemExit(1)
@@ -176,6 +282,19 @@ raise SystemExit(1)
             text=True,
             timeout=20,
             check=False,
+        )
+
+    def popen_cli(self, *args: str, cwd: Path | None = None, env_extra: dict[str, str] | None = None) -> subprocess.Popen[str]:
+        env = dict(self.env)
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.Popen(
+            [sys.executable, "-m", "agentbus", *args],
+            cwd=str(cwd or self.root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         )
 
     def read_wakes(self) -> list[dict]:
@@ -444,31 +563,790 @@ raise SystemExit(1)
         reap_project(proj)
         self.assertTrue(any(d3["run_id"] in w["message"] for w in self.read_wakes()))
 
+    def _why(self, run_id: str, cwd: Path) -> dict:
+        r = self.run_cli("why", run_id, "--json", cwd=cwd)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def _insert_queued_spawn_run(self, project_id: str, run_id: str, queued_until: int, prompt_path: Path, root: Path) -> None:
+        now = int(time.time())
+        conn = connect_bus(project_id)
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """
+            INSERT INTO runs(run_id, project_id, caller_agent, caller_session_id, caller_cwd, target_agent,
+              prompt_path, state, active_attempt_id, created_at, updated_at)
+            VALUES (?, ?, 'codex', ?, ?, 'dsh', ?, 'queued', ?, ?, ?)
+            """,
+            (run_id, project_id, f"thread-{run_id}", str(root), str(prompt_path), f"{run_id}-a1", now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO attempts(attempt_id, attempt_token, run_id, attempt_no, dispatch_mode,
+              worker_agent, status, queued_until)
+            VALUES (?, ?, ?, 1, 'spawn', 'dsh', 'queued', ?)
+            """,
+            (f"{run_id}-a1", f"{run_id}-tok", run_id, queued_until),
+        )
+        conn.execute("COMMIT")
+        conn.close()
+
+    def test_v0_db_migration_backfills_events_and_clears_denormalized(self) -> None:
+        repo = _init_git_repo(self.root / "legacy")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        db_path = self.home / "projects" / "legacy" / "bus.sqlite"
+        db_path.unlink()
+        t0 = 1_700_000_000
+        v0 = sqlite3.connect(str(db_path))
+        v0.executescript(V0_BUS_SCHEMA)
+        v0.execute("INSERT INTO counters(name, value) VALUES('run_seq', 2)")
+        v0.execute(
+            """
+            INSERT INTO runs(run_id, project_id, caller_agent, caller_session_id, target_agent, prompt_path,
+              state, active_attempt_id, waiting_planner, planner_due_at, planner_notified, created_at, updated_at)
+            VALUES ('legacy-0001', 'legacy', 'codex', 'old-thread', 'pull', '/tmp/p1.md',
+              'succeeded', 'legacy-0001-a1', 1, ?, 1, ?, ?)
+            """,
+            (t0 + 610, t0, t0 + 10),
+        )
+        v0.execute(
+            """
+            INSERT INTO runs(run_id, project_id, caller_agent, caller_session_id, target_agent, prompt_path,
+              state, active_attempt_id, created_at, updated_at)
+            VALUES ('legacy-0002', 'legacy', 'codex', 'other-thread', 'pull', '/tmp/p2.md',
+              'queued', 'legacy-0002-a1', ?, ?)
+            """,
+            (t0 + 20, t0 + 20),
+        )
+        v0.execute(
+            """
+            INSERT INTO attempts(attempt_id, attempt_token, run_id, attempt_no, dispatch_mode, worker_agent,
+              status, started_at, finished_at, wake_enqueued, summary)
+            VALUES ('legacy-0001-a1', 'legacy-tok-1', 'legacy-0001', 1, 'pull', 'dsh', 'succeeded', ?, ?, 1, 'old done')
+            """,
+            (t0 + 5, t0 + 8),
+        )
+        v0.execute(
+            """
+            INSERT INTO attempts(attempt_id, attempt_token, run_id, attempt_no, dispatch_mode, worker_agent,
+              status, wake_enqueued)
+            VALUES ('legacy-0002-a1', 'legacy-tok-2', 'legacy-0002', 1, 'pull', 'pull', 'queued', 0)
+            """
+        )
+        v0.execute(
+            """
+            INSERT INTO outbox(wake_id, run_id, attempt_id, event_type, target_agent, target_session_id,
+              payload_json, status, attempts, max_attempts, next_retry_at, created_at, sent_at)
+            VALUES ('wake-legacy1', 'legacy-0001', 'legacy-0001-a1', 'wake_planner', 'codex', 'old-thread',
+              ?, 'sent', 1, 5, ?, ?, ?)
+            """,
+            (json.dumps({"run_id": "legacy-0001", "status": "SUCCEEDED"}), t0, t0 + 8, t0 + 9),
+        )
+        v0.commit()
+        v0.close()
+
+        proj = get_project("legacy")
+        assert proj is not None
+
+        # Opening the bus lazily migrates the v0 schema and backfills causal events.
+        ls = self.run_cli("ls", "--json", cwd=repo)
+        self.assertEqual(ls.returncode, 0, ls.stderr)
+        rows = {r["run_id"]: r for r in json.loads(ls.stdout)["runs"]}
+        self.assertIn("STALLED", rows["legacy-0001"]["flags"])
+        self.assertTrue(rows["legacy-0001"]["stalled"])
+        self.assertIn("QUEUE_EXPIRED", rows["legacy-0002"]["flags"])
+
+        conn = connect_bus("legacy")
+        cols_runs = {r[1] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
+        cols_att = {r[1] for r in conn.execute("PRAGMA table_info(attempts)").fetchall()}
+        self.assertIn("queue_timeout_s", cols_runs)
+        self.assertTrue({"queued_until", "claimed_at_ns"} <= cols_att)
+        self.assertTrue(
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_attempts_status_queue'"
+            ).fetchone()
+        )
+        r1 = conn.execute("SELECT * FROM runs WHERE run_id='legacy-0001'").fetchone()
+        self.assertEqual(r1["queue_timeout_s"], 3600)
+        self.assertEqual((r1["waiting_planner"], r1["planner_due_at"], r1["planner_notified"]), (0, None, 0))
+        a2 = conn.execute("SELECT * FROM attempts WHERE attempt_id='legacy-0002-a1'").fetchone()
+        self.assertEqual(a2["queued_until"], t0 + 20 + 3600)
+        kinds1 = [r["kind"] for r in conn.execute("SELECT kind FROM events WHERE run_id='legacy-0001' ORDER BY id")]
+        for kind in (
+            "run_dispatched",
+            "planner_activity",
+            "attempt_queued",
+            "attempt_started",
+            "attempt_finished",
+            "outbox_enqueued",
+            "outbox_sent",
+            "stalled_alert",
+        ):
+            self.assertIn(kind, kinds1)
+        events_before = conn.execute("SELECT COUNT(*) AS c FROM events").fetchone()["c"]
+        conn.close()
+
+        # Re-running the migration via another connection is idempotent.
+        why1 = self._why("legacy-0001", repo)
+        conn = connect_bus("legacy")
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS c FROM events").fetchone()["c"], events_before)
+        conn.close()
+        self.assertTrue(why1["derived"]["waiting_planner"])
+        self.assertTrue(why1["derived"]["stalled"])
+        self.assertTrue(why1["derived"]["stalled_alerted"])
+        self.assertEqual(why1["derived"]["wake_id"], "wake-legacy1")
+
+        # The pre-upgrade queued run got a concrete deadline, so the reaper still expires and wakes it.
+        stats = reap_project(proj, now=t0 + 20 + 3601)
+        self.assertEqual(stats["queue_timeouts"], 1)
+        self.wait_for(lambda: len(self.read_wakes()) == 1)
+        self.assertIn("failure_class=queue_timeout", self.read_wakes()[0]["message"])
+        why2 = self._why("legacy-0002", repo)
+        self.assertEqual(why2["run"]["state"], "timeout")
+        self.assertEqual(why2["active_attempt"]["failure_class"], "queue_timeout")
+        self.assertIn("queue_expired", [e["kind"] for e in why2["timeline"]])
+
+    def test_queued_timeout_pull_spawn_claim_and_reaper(self) -> None:
+        repo = _init_git_repo(self.root / "qexp")
+        self.assertEqual(self.run_cli("init", "--queue-timeout", "30s", cwd=repo).returncode, 0)
+        init2 = json.loads(self.run_cli("init", "--queue-timeout", "45s", cwd=repo).stdout)
+        self.assertEqual(init2["queue_timeout_s"], 45)
+        proj = get_project("qexp")
+        assert proj is not None
+        prompt = self.root / "q.md"
+        prompt.write_text("Queue timeout\n", encoding="utf-8")
+
+        a = json.loads(self.run_cli("dispatch", "--to", "pull", "--from", "codex:qa", "--queue-timeout", "1s", "--prompt-file", str(prompt), cwd=repo).stdout)
+        b = json.loads(self.run_cli("dispatch", "--to", "pull", "--from", "codex:qb", "--prompt-file", str(prompt), cwd=repo).stdout)
+        c = json.loads(self.run_cli("dispatch", "--to", "pull", "--from", "codex:qc", "--queue-timeout", "1s", "--prompt-file", str(prompt), cwd=repo).stdout)
+        self.assertEqual(a["queue_timeout_s"], 1)
+        self.assertEqual(b["queue_timeout_s"], 45)
+        self.assertLessEqual(a["queued_until"], int(time.time()) + 2)
+        conn = connect_bus("qexp")
+        token_c = conn.execute("SELECT attempt_token FROM attempts WHERE attempt_id=?", (c["attempt_id"],)).fetchone()["attempt_token"]
+        conn.close()
+        time.sleep(1.2)
+
+        ls = json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)
+        rowflags = {r["run_id"]: r["flags"] for r in ls["runs"]}
+        self.assertIn("QUEUE_EXPIRED", rowflags[a["run_id"]])
+        self.assertIn("QUEUE_EXPIRED", rowflags[c["run_id"]])
+        self.assertNotIn("QUEUE_EXPIRED", rowflags[b["run_id"]])
+
+        why_a = self._why(a["run_id"], repo)
+        self.assertTrue(why_a["derived"]["queue_expired"])
+        self.assertIn("QUEUE_EXPIRED", why_a["derived"]["flags"])
+        self.assertTrue(any("queued_until" in reason for reason in why_a["diagnosis"]["reasons"]))
+
+        # Explicit claim of an expired queued run records TIMEOUT and wakes its planner.
+        late_c = self.run_cli("claim", "--run", c["run_id"], "--agent", "w1", "--json", cwd=repo)
+        self.assertEqual(late_c.returncode, 1)
+        self.assertEqual(json.loads(late_c.stderr)["error_code"], "queue_expired")
+        why_c = self._why(c["run_id"], repo)
+        self.assertEqual(why_c["run"]["state"], "timeout")
+        self.assertEqual(why_c["active_attempt"]["status"], "timeout")
+        self.assertEqual(why_c["active_attempt"]["failure_class"], "queue_timeout")
+        self.assertFalse(why_c["active_attempt"]["retryable"])
+        self.assertIn("queue_expired", [e["kind"] for e in why_c["timeline"]])
+        self.wait_for(lambda: len(self.read_wakes()) == 1)
+        self.assertIn("status=TIMEOUT", self.read_wakes()[0]["message"])
+        self.assertIn("failure_class=queue_timeout", self.read_wakes()[0]["message"])
+        self.assertEqual(self.read_wakes()[0]["thread"], "qc")
+        # The never-claimed token can never write a receipt.
+        late_done = self.run_cli("done", "--token", token_c, "--status", "succeeded", cwd=repo)
+        self.assertEqual(late_done.returncode, 1)
+        self.assertEqual(json.loads(late_done.stderr)["error_code"], "attempt_already_closed")
+
+        # Auto claim skips the expired head (expiring it) and claims the next valid task.
+        claim = self.run_cli("claim", "--agent", "w2", "--json", cwd=repo)
+        self.assertEqual(claim.returncode, 0, claim.stderr)
+        self.assertEqual(json.loads(claim.stdout)["run_id"], b["run_id"])
+        why_a2 = self._why(a["run_id"], repo)
+        self.assertEqual(why_a2["run"]["state"], "timeout")
+        self.assertEqual(why_a2["active_attempt"]["failure_class"], "queue_timeout")
+        self.wait_for(lambda: len(self.read_wakes()) == 2)
+        self.assertEqual(self.read_wakes()[1]["thread"], "qa")
+        empty = self.run_cli("claim", "--agent", "w3", "--json", cwd=repo)
+        self.assertEqual(empty.returncode, 1)
+        self.assertEqual(json.loads(empty.stderr)["error_code"], "no_pull_task")
+
+        # Reaper sweep expires queued pull + queued spawn attempts (wrapper never launched).
+        d = json.loads(self.run_cli("dispatch", "--to", "pull", "--from", "codex:qd", "--prompt-file", str(prompt), cwd=repo).stdout)
+        now = int(time.time())
+        conn = connect_bus("qexp")
+        conn.execute("UPDATE attempts SET queued_until = ? WHERE attempt_id = ?", (now - 10, d["attempt_id"]))
+        conn.close()
+        self._insert_queued_spawn_run("qexp", "qexp-spawnq", now - 5, prompt, repo)
+        stats = reap_project(proj, now=now)
+        self.assertEqual(stats["queue_timeouts"], 2)
+        self.wait_for(lambda: len(self.read_wakes()) == 4)
+        by_thread = {w["thread"]: w["message"] for w in self.read_wakes()}
+        self.assertEqual(self.read_wakes()[2]["thread"], "qd")
+        self.assertIn("pull attempt was not claimed", by_thread["qd"])
+        self.assertIn("spawn attempt did not start", by_thread["thread-qexp-spawnq"])
+        for thr in ("qd", "thread-qexp-spawnq"):
+            self.assertIn("failure_class=queue_timeout", by_thread[thr])
+            self.assertIn("status=TIMEOUT", by_thread[thr])
+        why_d = self._why(d["run_id"], repo)
+        self.assertEqual(why_d["run"]["state"], "timeout")
+        self.assertEqual(why_d["active_attempt"]["failure_class"], "queue_timeout")
+        self.assertIn("queue_expired", [e["kind"] for e in why_d["timeline"]])
+        why_s = self._why("qexp-spawnq", repo)
+        self.assertEqual(why_s["run"]["state"], "timeout")
+        self.assertEqual(why_s["active_attempt"]["dispatch_mode"], "spawn")
+        qexp = next(e for e in why_s["timeline"] if e["kind"] == "queue_expired")
+        self.assertEqual(qexp["data"]["dispatch_mode"], "spawn")
+        # Idempotent: a second sweep does not expire/notify again.
+        self.assertEqual(reap_project(proj, now=now + 1)["queue_timeouts"], 0)
+        time.sleep(0.2)
+        self.assertEqual(len(self.read_wakes()), 4)
+
+        # A queued spawn attempt is owned by its wrapper; manual claim needs --force.
+        self._insert_queued_spawn_run("qexp", "qexp-spawnq2", now + 600, prompt, repo)
+        no_force = self.run_cli("claim", "--run", "qexp-spawnq2", "--agent", "w4", "--json", cwd=repo)
+        self.assertEqual(no_force.returncode, 1)
+        self.assertEqual(json.loads(no_force.stderr)["error_code"], "attempt_not_claimable")
+        forced = self.run_cli("claim", "--run", "qexp-spawnq2", "--agent", "w4", "--force", "--json", cwd=repo)
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+        self.assertEqual(json.loads(forced.stdout)["attempt_no"], 2)
+        why_s2 = self._why("qexp-spawnq2", repo)
+        self.assertEqual(why_s2["run"]["state"], "running")
+        self.assertEqual([a["status"] for a in why_s2["attempts"]], ["superseded", "running"])
+        self.assertIn("attempt_superseded", [e["kind"] for e in why_s2["timeline"]])
+
+    def test_concurrent_claim_single_winner_and_force_preemption(self) -> None:
+        repo = _init_git_repo(self.root / "conc")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        prompt = self.root / "c.md"
+        prompt.write_text("Concurrent\n", encoding="utf-8")
+
+        d = json.loads(self.run_cli("dispatch", "--to", "pull", "--from", "codex:cc", "--prompt-file", str(prompt), cwd=repo).stdout)
+        procs = [self.popen_cli("claim", "--agent", f"w{i}", "--json", cwd=repo) for i in range(6)]
+        results = []
+        for p in procs:
+            out, err = p.communicate(timeout=20)
+            results.append((p.returncode, out, err))
+        winners = [(rc, out) for rc, out, _ in results if rc == 0]
+        losers = [(rc, err) for rc, _, err in results if rc != 0]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(json.loads(winners[0][1])["run_id"], d["run_id"])
+        self.assertEqual(json.loads(winners[0][1])["attempt_no"], 1)
+        self.assertEqual(len(losers), 5)
+        for rc, err in losers:
+            self.assertEqual(rc, 1)
+            self.assertEqual(json.loads(err)["error_code"], "no_pull_task")
+        conn = connect_bus("conc")
+        atts = conn.execute("SELECT * FROM attempts WHERE run_id=?", (d["run_id"],)).fetchall()
+        self.assertEqual([a["status"] for a in atts], ["running"])
+        started = conn.execute("SELECT COUNT(*) AS c FROM events WHERE run_id=? AND kind='attempt_started'", (d["run_id"],)).fetchone()["c"]
+        conn.close()
+        self.assertEqual(started, 1)
+
+        # --force without a concurrent claim supersedes the running attempt.
+        f = json.loads(self.run_cli("dispatch", "--to", "pull", "--from", "codex:cf", "--prompt-file", str(prompt), cwd=repo).stdout)
+        f1 = json.loads(self.run_cli("claim", "--run", f["run_id"], "--agent", "w0", "--json", cwd=repo).stdout)
+        no_force = self.run_cli("claim", "--run", f["run_id"], "--agent", "w1", "--json", cwd=repo)
+        self.assertEqual(no_force.returncode, 1)
+        self.assertEqual(json.loads(no_force.stderr)["error_code"], "attempt_still_active")
+
+        # Deterministic concurrent --force: both commands begin before the winner writes claimed_at_ns.
+        import threading
+        import agentbus.cli as cli_mod
+
+        orig_print = cli_mod._print_json
+        orig_time_ns = time.time_ns
+        barrier = threading.Barrier(2)
+        lock = threading.Lock()
+        call_count = {"n": 0}
+        base_ns = time.time_ns()
+
+        def fake_time_ns() -> int:
+            with lock:
+                call_count["n"] += 1
+                n = call_count["n"]
+            if n <= 2:
+                barrier.wait(timeout=10)
+                return base_ns
+            return base_ns + 10_000_000
+
+        printed: list[tuple[dict, bool]] = []
+
+        def fake_print(data: dict, *, err: bool = False) -> None:
+            printed.append((data, err))
+
+        rcs: list[int] = []
+
+        def worker(agent: str) -> None:
+            rcs.append(cli_mod.main(["claim", "--project", "conc", "--run", f["run_id"], "--agent", agent, "--force", "--json"]))
+
+        try:
+            time.time_ns = fake_time_ns
+            cli_mod._print_json = fake_print
+            threads = [threading.Thread(target=worker, args=(f"fw{i}",)) for i in range(2)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=20)
+                self.assertFalse(th.is_alive())
+        finally:
+            time.time_ns = orig_time_ns
+            cli_mod._print_json = orig_print
+
+        self.assertEqual(sorted(rcs), [0, 1])
+        ok_payload = next(p for p, err in printed if p.get("ok") is True and not err)
+        err_payload = next(p for p, err in printed if p.get("ok") is False and err)
+        self.assertEqual(ok_payload["attempt_no"], 2)
+        self.assertEqual(err_payload["error_code"], "concurrent_claim")
+        why = self._why(f["run_id"], repo)
+        self.assertEqual([a["status"] for a in why["attempts"]], ["superseded", "running"])
+        self.assertEqual(why["run"]["active_attempt_id"], f"{f['run_id']}-a2")
+        superseded = [e for e in why["timeline"] if e["kind"] == "attempt_superseded"]
+        self.assertEqual(len(superseded), 1)
+        self.assertEqual(superseded[0]["attempt_id"], f1["attempt_id"])
+        self.assertEqual(why["timeline"][-1]["kind"], "attempt_started")
+        self.assertEqual(why["timeline"][-1]["attempt_id"], f"{f['run_id']}-a2")
+
+        # The superseded attempt's token can never write a late receipt.
+        late = self.run_cli("done", "--token", f1["attempt_token"], "--status", "succeeded", cwd=repo)
+        self.assertEqual(late.returncode, 1)
+        self.assertEqual(json.loads(late.stderr)["error_code"], "attempt_already_closed")
+        # Sequential --force afterwards works and supersedes a2.
+        f3 = self.run_cli("claim", "--run", f["run_id"], "--agent", "w9", "--force", "--json", cwd=repo)
+        self.assertEqual(f3.returncode, 0, f3.stderr)
+        self.assertEqual(json.loads(f3.stdout)["attempt_no"], 3)
+
+    def test_cancel_three_semantics_and_reopen(self) -> None:
+        repo = _init_git_repo(self.root / "cancelp")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        proj = get_project("cancelp")
+        assert proj is not None
+        prompt = self.root / "x.md"
+        prompt.write_text("Cancel\n", encoding="utf-8")
+
+        # 1) Queued: immediate cancel, never claimable, no planner wake.
+        r1 = json.loads(self.run_cli("dispatch", "--to", "pull", "--from", "codex:cx1", "--prompt-file", str(prompt), cwd=repo).stdout)
+        conn = connect_bus("cancelp")
+        tok1_a1 = conn.execute("SELECT attempt_token FROM attempts WHERE attempt_id=?", (r1["attempt_id"],)).fetchone()["attempt_token"]
+        conn.close()
+        c1 = self.run_cli("cancel", "--run", r1["run_id"], "--reason", "no longer needed", cwd=repo)
+        self.assertEqual(c1.returncode, 0, c1.stderr)
+        o1 = json.loads(c1.stdout)
+        self.assertEqual(o1["outcome"], "cancelled_queued")
+        self.assertFalse(o1["already_cancelled"])
+        self.assertEqual(o1["killed_pids"], [])
+        why1 = self._why(r1["run_id"], repo)
+        self.assertEqual(why1["run"]["state"], "cancelled")
+        self.assertEqual(why1["active_attempt"]["status"], "cancelled")
+        self.assertEqual(why1["outbox"], [])
+        self.assertTrue(any("run was cancelled" in reason for reason in why1["diagnosis"]["reasons"]))
+        cancelled_ev = [e for e in why1["timeline"] if e["kind"] == "run_cancelled"]
+        self.assertEqual(len(cancelled_ev), 1)
+        self.assertEqual(cancelled_ev[0]["data"]["outcome"], "cancelled_queued")
+        self.assertEqual(cancelled_ev[0]["data"]["reason"], "no longer needed")
+        claim_any = self.run_cli("claim", "--json", cwd=repo)
+        self.assertEqual(claim_any.returncode, 1)
+        self.assertEqual(json.loads(claim_any.stderr)["error_code"], "no_pull_task")
+        claim_r1 = self.run_cli("claim", "--run", r1["run_id"], "--json", cwd=repo)
+        self.assertEqual(claim_r1.returncode, 1)
+        self.assertEqual(json.loads(claim_r1.stderr)["error_code"], "run_cancelled")
+        c1_again = json.loads(self.run_cli("cancel", "--run", r1["run_id"], cwd=repo).stdout)
+        self.assertEqual(c1_again["outcome"], "already_cancelled")
+        self.assertTrue(c1_again["already_cancelled"])
+        # Old queued token rejected.
+        d1 = self.run_cli("done", "--token", tok1_a1, "--status", "succeeded", cwd=repo)
+        self.assertEqual(d1.returncode, 1)
+        self.assertEqual(json.loads(d1.stderr)["error_code"], "attempt_already_closed")
+
+        # 2a) Running pull: invalidate token, cancel, late done rejected, no wake.
+        r2 = json.loads(self.run_cli("dispatch", "--to", "pull", "--from", "codex:cx2", "--prompt-file", str(prompt), cwd=repo).stdout)
+        c2 = json.loads(self.run_cli("claim", "--run", r2["run_id"], "--agent", "wpull", "--json", cwd=repo).stdout)
+        c1 = self.run_cli("cancel", "--run", r2["run_id"], cwd=repo)
+        self.assertEqual(c1.returncode, 0, c1.stderr)
+        self.assertEqual(json.loads(c1.stdout)["outcome"], "cancelled_active")
+        late2 = self.run_cli("done", "--token", c2["attempt_token"], "--status", "succeeded", "--summary", "too late", cwd=repo)
+        self.assertEqual(late2.returncode, 1)
+        self.assertEqual(json.loads(late2.stderr)["error_code"], "attempt_already_closed")
+        why2 = self._why(r2["run_id"], repo)
+        self.assertEqual(why2["run"]["state"], "cancelled")
+        self.assertEqual(why2["active_attempt"]["status"], "cancelled")
+        self.assertEqual(why2["outbox"], [])
+        self.assertEqual(reap_project(proj)["timeouts"], 0)
+        time.sleep(0.2)
+        self.assertEqual(self.read_wakes(), [])
+
+        # 2b) Running spawn: local process group is actually killed and wrapper cannot overwrite state.
+        self.dsh_mode_file.write_text("sleep_clean", encoding="utf-8")
+        r3 = json.loads(self.run_cli("dispatch", "--to", "dsh", "--from", "codex:cx3", "--prompt-file", str(prompt), cwd=repo).stdout)
+        conn = connect_bus("cancelp")
+        self.wait_for(
+            lambda: (conn.execute("SELECT status, worker_pid FROM attempts WHERE attempt_id=?", (r3["attempt_id"],)).fetchone() or {})["status"] == "running"
+            and conn.execute("SELECT worker_pid FROM attempts WHERE attempt_id=?", (r3["attempt_id"],)).fetchone()["worker_pid"] is not None
+            and is_pid_alive(conn.execute("SELECT worker_pid FROM attempts WHERE attempt_id=?", (r3["attempt_id"],)).fetchone()["worker_pid"])
+        )
+        spawn_pid = int(conn.execute("SELECT worker_pid FROM attempts WHERE attempt_id=?", (r3["attempt_id"],)).fetchone()["worker_pid"])
+        conn.close()
+        c3 = self.run_cli("cancel", "--run", r3["run_id"], cwd=repo)
+        self.assertEqual(c3.returncode, 0, c3.stderr)
+        o3 = json.loads(c3.stdout)
+        self.assertEqual(o3["outcome"], "cancelled_active")
+        self.assertIn(spawn_pid, o3["killed_pids"])
+        self.wait_for(lambda: not is_pid_alive(spawn_pid))
+        time.sleep(0.6)
+        why3 = self._why(r3["run_id"], repo)
+        self.assertEqual(why3["run"]["state"], "cancelled")
+        self.assertEqual(why3["active_attempt"]["status"], "cancelled")
+        self.assertEqual(why3["active_attempt"]["wake_enqueued"], 1)
+        self.assertEqual(why3["outbox"], [])
+        self.assertEqual(reap_project(proj)["timeouts"], 0)
+        time.sleep(0.2)
+        self.assertEqual(self.read_wakes(), [])
+
+        # 2c) Verifying: verify process is killed, token invalid, late done rejected.
+        r4 = json.loads(self.run_cli("dispatch", "--to", "pull", "--from", "codex:cx4", "--verify", "sleep 20", "--prompt-file", str(prompt), cwd=repo).stdout)
+        c4 = json.loads(self.run_cli("claim", "--run", r4["run_id"], "--agent", "wv", "--json", cwd=repo).stdout)
+        done4 = self.run_cli("done", "--token", c4["attempt_token"], "--status", "succeeded", "--summary", "claim done", cwd=repo)
+        self.assertEqual(done4.returncode, 0, done4.stderr)
+        self.assertEqual(json.loads(done4.stdout)["status"], "verifying")
+        dummy = subprocess.Popen(["sleep", "30"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            conn = connect_bus("cancelp")
+            conn.execute("UPDATE attempts SET verify_pid = ?, verify_started = 1 WHERE attempt_id = ?", (dummy.pid, c4["attempt_id"]))
+            conn.close()
+            c4c = self.run_cli("cancel", "--run", r4["run_id"], cwd=repo)
+            self.assertEqual(c4c.returncode, 0, c4c.stderr)
+            o4 = json.loads(c4c.stdout)
+            self.assertEqual(o4["outcome"], "cancelled_active")
+            self.assertIn(dummy.pid, o4["killed_pids"])
+            # Reap the child: killpg terminates sleep, and poll() clears the zombie state.
+            self.wait_for(lambda: dummy.poll() is not None)
+            self.assertLess(dummy.returncode, 0)
+            late4 = self.run_cli("done", "--token", c4["attempt_token"], "--status", "failed", cwd=repo)
+            self.assertEqual(late4.returncode, 1)
+            self.assertEqual(json.loads(late4.stderr)["error_code"], "attempt_already_closed")
+        finally:
+            if dummy.poll() is None:
+                dummy.kill()
+                dummy.wait(timeout=5)
+        rs4 = reap_project(proj)
+        self.assertEqual((rs4["verify_started"], rs4["verify_failed"]), (0, 0))
+        why4 = self._why(r4["run_id"], repo)
+        self.assertEqual(why4["active_attempt"]["status"], "cancelled")
+        self.assertEqual(why4["outbox"], [])
+
+        # 3) Terminal runs: only cancelled is idempotent; succeeded/failed refuse rewrite.
+        r5 = json.loads(self.run_cli("dispatch", "--to", "pull", "--from", "codex:cx5", "--prompt-file", str(prompt), cwd=repo).stdout)
+        c5 = json.loads(self.run_cli("claim", "--run", r5["run_id"], "--agent", "w5", "--json", cwd=repo).stdout)
+        done5 = self.run_cli("done", "--token", c5["attempt_token"], "--status", "succeeded", "--summary", "finished", cwd=repo)
+        self.assertEqual(done5.returncode, 0)
+        self.wait_for(lambda: len(self.read_wakes()) == 1)
+        why5_before = self._why(r5["run_id"], repo)
+        c5c = self.run_cli("cancel", "--run", r5["run_id"], cwd=repo)
+        self.assertEqual(c5c.returncode, 1)
+        self.assertEqual(json.loads(c5c.stderr)["error_code"], "run_not_cancellable")
+        why5_after = self._why(r5["run_id"], repo)
+        self.assertEqual(why5_after["run"]["state"], "succeeded")
+        self.assertEqual(why5_after["active_attempt"]["status"], "succeeded")
+        self.assertEqual(
+            [e["kind"] for e in why5_after["timeline"]],
+            [e["kind"] for e in why5_before["timeline"]],
+        )
+
+        # Cancelled runs can only be reopened explicitly with --force.
+        reopen = self.run_cli("claim", "--run", r1["run_id"], "--agent", "wr", "--json", "--force", cwd=repo)
+        self.assertEqual(reopen.returncode, 0, reopen.stderr)
+        ro = json.loads(reopen.stdout)
+        self.assertEqual(ro["attempt_no"], 2)
+        self.assertNotEqual(ro["attempt_token"], tok1_a1)
+        why1b = self._why(r1["run_id"], repo)
+        self.assertEqual(why1b["run"]["state"], "running")
+        self.assertEqual([a["status"] for a in why1b["attempts"]], ["cancelled", "running"])
+        kinds = [e["kind"] for e in why1b["timeline"]]
+        self.assertIn("run_reopened", kinds)
+        started_ev = [e for e in why1b["timeline"] if e["kind"] == "attempt_started"]
+        self.assertEqual(started_ev[-1]["data"]["via"], "claim_force_reopen")
+        # Late done from the reopened attempt is rejected once it is cancelled again.
+        cancel_ro = json.loads(self.run_cli("cancel", "--run", r1["run_id"], cwd=repo).stdout)
+        self.assertEqual(cancel_ro["outcome"], "cancelled_active")
+        late_ro = self.run_cli("done", "--token", ro["attempt_token"], "--status", "succeeded", cwd=repo)
+        self.assertEqual(late_ro.returncode, 1)
+        self.assertEqual(json.loads(late_ro.stderr)["error_code"], "attempt_already_closed")
+        kinds_final = [e["kind"] for e in self._why(r1["run_id"], repo)["timeline"]]
+        self.assertEqual(kinds_final.count("run_cancelled"), 2)
+
+    def test_events_why_derived_flags_outbox_and_verify_timeline(self) -> None:
+        repo = _init_git_repo(self.root / "whyproj")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        proj = get_project("whyproj")
+        assert proj is not None
+        prompt = self.root / "w.md"
+        prompt.write_text("Why\n", encoding="utf-8")
+
+        # Happy path timeline is complete and ordered.
+        r1 = json.loads(self.run_cli("dispatch", "--to", "pull", "--from", "codex:tw", "--prompt-file", str(prompt), cwd=repo).stdout)
+        c1 = json.loads(self.run_cli("claim", "--run", r1["run_id"], "--agent", "w1", "--session", "s1", "--json", cwd=repo).stdout)
+        self.run_cli("done", "--token", c1["attempt_token"], "--status", "succeeded", "--summary", "first pass", cwd=repo)
+        self.wait_for(lambda: len(self.read_wakes()) == 1)
+        why1 = self._why(r1["run_id"], repo)
+        self.assertEqual(
+            [e["kind"] for e in why1["timeline"]],
+            [
+                "run_dispatched",
+                "attempt_queued",
+                "planner_activity",
+                "attempt_started",
+                "attempt_finished",
+                "outbox_enqueued",
+                "outbox_sent",
+            ],
+        )
+        self.assertEqual(why1["timeline"][0]["data"]["dispatch_mode"], "pull")
+        self.assertEqual(why1["timeline"][3]["data"]["via"], "claim")
+        self.assertEqual(why1["timeline"][3]["actor"], "w1:s1")
+        self.assertEqual(why1["timeline"][6]["data"]["wake_id"], why1["outbox"][0]["wake_id"])
+        self.assertEqual(why1["derived"]["flags"], ["WAITING_PLANNER"])
+        self.assertTrue(why1["derived"]["waiting_planner"])
+        self.assertFalse(why1["derived"]["stalled"])
+        self.assertFalse(why1["derived"]["stalled_alerted"])
+        self.assertEqual(why1["derived"]["wake_id"], why1["outbox"][0]["wake_id"])
+        diag1 = why1["diagnosis"]
+        self.assertTrue(any("waiting for planner codex:tw" in x for x in diag1["reasons"]))
+        joined = "\n".join(diag1["next_actions"])
+        self.assertIn("--retry-of", joined)
+        self.assertIn("claim --project whyproj --run whyproj-0001", joined)
+        self.assertIn("agentbus cancel --project whyproj --run whyproj-0001", joined)
+
+        ls1 = json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)
+        row1 = [r for r in ls1["runs"] if r["run_id"] == r1["run_id"]][0]
+        self.assertEqual(row1["flags"], ["WAITING_PLANNER"])
+        self.assertTrue(row1["waiting_planner"])
+        self.assertFalse(row1["stalled"])
+
+        text = self.run_cli("why", r1["run_id"], cwd=repo)
+        self.assertEqual(text.returncode, 0, text.stderr)
+        for needle in ("TIMELINE (7 events)", "OUTBOX", "DIAGNOSIS", "NEXT", "flags: WAITING_PLANNER", "run_dispatched", "outbox_sent"):
+            self.assertIn(needle, text.stdout)
+
+        # Move the delivery into the past -> STALLED derives from events, reaper alerts once.
+        conn = connect_bus("whyproj")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("UPDATE outbox SET sent_at = sent_at - 700 WHERE run_id = ?", (r1["run_id"],))
+        conn.execute("UPDATE events SET ts = ts - 700 WHERE run_id = ? AND kind = 'outbox_sent'", (r1["run_id"],))
+        conn.execute("COMMIT")
+        conn.close()
+        why1s = self._why(r1["run_id"], repo)
+        self.assertEqual(why1s["derived"]["flags"], ["STALLED"])
+        self.assertTrue(why1s["derived"]["stalled"])
+        self.assertFalse(why1s["derived"]["stalled_alerted"])
+        self.assertTrue(any("planner_grace_s=600 elapsed" in x and "not yet recorded" in x for x in why1s["diagnosis"]["reasons"]))
+        rs = reap_project(proj)
+        self.assertEqual(rs["stalled_alerts"], 1)
+        self.assertEqual(reap_project(proj)["stalled_alerts"], 0)
+        why1a = self._why(r1["run_id"], repo)
+        self.assertTrue(why1a["derived"]["stalled_alerted"])
+        self.assertEqual(why1a["derived"]["flags"], ["STALLED"])
+        self.assertTrue(any("STALLED alert recorded" in x for x in why1a["diagnosis"]["reasons"]))
+        self.assertIn("stalled_alert", [e["kind"] for e in why1a["timeline"]])
+        ls1a = json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)
+        self.assertIn("STALLED", [r for r in ls1a["runs"] if r["run_id"] == r1["run_id"]][0]["flags"])
+
+        # A new dispatch by the same caller clears WAITING_PLANNER/STALLED via planner_activity.
+        r2 = json.loads(self.run_cli("dispatch", "--to", "pull", "--from", "codex:tw", "--prompt-file", str(prompt), cwd=repo).stdout)
+        why1c = self._why(r1["run_id"], repo)
+        self.assertFalse(why1c["derived"]["waiting_planner"])
+        self.assertFalse(why1c["derived"]["stalled"])
+        self.assertEqual(why1c["derived"]["flags"], [])
+        cleared = [e for e in why1c["timeline"] if e["kind"] == "planner_wait_cleared"]
+        self.assertEqual(len(cleared), 1)
+        self.assertEqual(cleared[0]["data"]["by_run_id"], r2["run_id"])
+        why2 = self._why(r2["run_id"], repo)
+        self.assertEqual(why2["run"]["state"], "queued")
+        self.assertEqual(why2["derived"]["flags"], [])
+
+        # OUTBOX_PENDING -> DEAD_OUTBOX, with why explaining the delivery failure.
+        self.codex_mode_file.write_text("fail", encoding="utf-8")
+        r3 = json.loads(self.run_cli("dispatch", "--to", "pull", "--from", "codex:tw3", "--prompt-file", str(prompt), cwd=repo).stdout)
+        c3 = json.loads(self.run_cli("claim", "--run", r3["run_id"], "--agent", "w3", "--json", cwd=repo).stdout)
+        done3 = self.run_cli("done", "--token", c3["attempt_token"], "--status", "failed", "--summary", "oops", cwd=repo)
+        self.assertEqual(done3.returncode, 0)
+        why3p = self._why(r3["run_id"], repo)
+        self.assertEqual(why3p["derived"]["flags"], ["OUTBOX_PENDING"])
+        self.assertEqual(why3p["derived"]["pending_outbox"], 1)
+        self.assertEqual(why3p["outbox"][0]["status"], "pending")
+        self.assertEqual(why3p["outbox"][0]["attempts"], 1)
+        self.assertTrue(any("is pending" in x and "simulated queue error" in x for x in why3p["diagnosis"]["reasons"]))
+        base_t = int(time.time()) + 20
+        dead_total = 0
+        for i in range(4):
+            dead_total += reap_project(proj, now=base_t + i * 600)["outbox_dead"]
+        self.assertEqual(dead_total, 1)
+        why3d = self._why(r3["run_id"], repo)
+        self.assertEqual(why3d["derived"]["flags"], ["DEAD_OUTBOX"])
+        self.assertEqual(why3d["derived"]["dead_outbox"], 1)
+        self.assertEqual(why3d["outbox"][0]["status"], "dead")
+        self.assertTrue(any("DEAD after 5/5" in x for x in why3d["diagnosis"]["reasons"]))
+        kinds3 = [e["kind"] for e in why3d["timeline"]]
+        for kind in ("attempt_finished", "outbox_enqueued", "outbox_retry", "outbox_dead"):
+            self.assertIn(kind, kinds3)
+        self.assertNotIn("outbox_sent", kinds3)
+
+        # Verify lifecycle events are recorded without losing the wake reasoning.
+        self.codex_mode_file.write_text("ok", encoding="utf-8")
+        r4 = json.loads(self.run_cli("dispatch", "--to", "pull", "--from", "codex:tw4", "--verify", "true", "--prompt-file", str(prompt), cwd=repo).stdout)
+        c4 = json.loads(self.run_cli("claim", "--run", r4["run_id"], "--agent", "w4", "--json", cwd=repo).stdout)
+        done4 = self.run_cli("done", "--token", c4["attempt_token"], "--status", "succeeded", "--summary", "coded", cwd=repo)
+        self.assertEqual(json.loads(done4.stdout)["status"], "verifying")
+        why4a = self._why(r4["run_id"], repo)
+        self.assertIn("verification_requested", [e["kind"] for e in why4a["timeline"]])
+        self.assertEqual(why4a["active_attempt"]["status"], "verifying")
+        self.assertTrue(any("async verify is in progress" in x for x in why4a["diagnosis"]["reasons"]))
+        rs4v = reap_project(proj)
+        self.assertEqual(rs4v["verify_started"], 1)
+        self.wait_for(lambda: any(w["thread"] == "tw4" for w in self.read_wakes()))
+        why4b = self._why(r4["run_id"], repo)
+        kinds4 = [e["kind"] for e in why4b["timeline"]]
+        for kind in (
+            "verification_requested",
+            "verification_dispatched",
+            "verification_command_started",
+            "verification_finished",
+            "attempt_finished",
+            "outbox_enqueued",
+            "outbox_sent",
+        ):
+            self.assertIn(kind, kinds4)
+        self.assertEqual(why4b["run"]["state"], "succeeded")
+        self.assertEqual(why4b["active_attempt"]["failure_class"], None)
+        self.assertIn("WAITING_PLANNER", why4b["derived"]["flags"])
+
+        # Unknown runs and unknown cancel/why project scoping fail closed.
+        missing = self.run_cli("why", "whyproj-9999", "--json", cwd=repo)
+        self.assertEqual(missing.returncode, 1)
+        self.assertEqual(json.loads(missing.stderr)["error_code"], "run_not_found")
+
+    def test_reaper_recovers_stuck_timing_out_attempt(self) -> None:
+        repo = _init_git_repo(self.root / "tmo")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        proj = get_project("tmo")
+        assert proj is not None
+        prompt = self.root / "t.md"
+        prompt.write_text("Timing out\n", encoding="utf-8")
+        d = json.loads(self.run_cli("dispatch", "--to", "pull", "--from", "codex:tmo", "--prompt-file", str(prompt), cwd=repo).stdout)
+        c = json.loads(self.run_cli("claim", "--agent", "w", "--json", cwd=repo).stdout)
+
+        # Simulate a reaper crash right after it CAS-marked the attempt `timing_out`.
+        conn = connect_bus("tmo")
+        conn.execute("UPDATE attempts SET status = 'timing_out' WHERE attempt_id = ?", (c["attempt_id"],))
+        conn.close()
+        # timing_out is owned by the reaper: done cannot overwrite it.
+        late = self.run_cli("done", "--token", c["attempt_token"], "--status", "succeeded", cwd=repo)
+        self.assertEqual(late.returncode, 1)
+        self.assertEqual(json.loads(late.stderr)["error_code"], "attempt_already_closed")
+
+        stats = reap_project(proj)
+        self.assertEqual(stats["timeouts"], 1)
+        self.wait_for(lambda: len(self.read_wakes()) == 1)
+        self.assertIn("status=TIMEOUT", self.read_wakes()[0]["message"])
+        self.assertIn("failure_class=pull_timeout", self.read_wakes()[0]["message"])
+        why = self._why(d["run_id"], repo)
+        self.assertEqual(why["run"]["state"], "timeout")
+        self.assertEqual(why["active_attempt"]["status"], "timeout")
+        # Next sweep is a no-op: nothing remains stuck and no duplicate wake is sent.
+        self.assertEqual(reap_project(proj)["timeouts"], 0)
+        time.sleep(0.2)
+        self.assertEqual(len(self.read_wakes()), 1)
+
+    def test_outbox_crash_injection_recovery_and_delivery_dedupe(self) -> None:
+        repo = _init_git_repo(self.root / "crashp")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        proj = get_project("crashp")
+        assert proj is not None
+        prompt = self.root / "cr.md"
+        prompt.write_text("Crash\n", encoding="utf-8")
+
+        d = json.loads(self.run_cli("dispatch", "--to", "pull", "--from", "codex:tc", "--prompt-file", str(prompt), cwd=repo).stdout)
+        c = json.loads(self.run_cli("claim", "--agent", "w", "--json", cwd=repo).stdout)
+        dedupe_key = f"dedupe_key={d['run_id']}/{c['attempt_id']}"
+        self.codex_mode_file.write_text("kill_after_log", encoding="utf-8")
+        crashed = self.run_cli("done", "--token", c["attempt_token"], "--status", "succeeded", "--summary", "crash me", cwd=repo)
+        self.assertEqual(crashed.returncode, -9)
+        # Delivery happened, but the sender died before marking the outbox row sent.
+        self.assertEqual(len(self.read_wakes()), 1)
+        conn = connect_bus("crashp")
+        ob = conn.execute("SELECT * FROM outbox WHERE run_id=?", (d["run_id"],)).fetchone()
+        self.assertEqual((ob["status"], ob["attempts"]), ("sending", 1))
+        kinds = [r["kind"] for r in conn.execute("SELECT kind FROM events WHERE run_id=? ORDER BY id", (d["run_id"],))]
+        conn.close()
+        self.assertIn("outbox_enqueued", kinds)
+        self.assertNotIn("outbox_sent", kinds)
+        why_mid = self._why(d["run_id"], repo)
+        self.assertEqual(why_mid["derived"]["flags"], ["OUTBOX_PENDING"])
+        self.assertTrue(any("is sending" in x for x in why_mid["diagnosis"]["reasons"]))
+
+        # Before the stale-sending cutoff, no resend and no recovery event.
+        self.codex_mode_file.write_text("ok", encoding="utf-8")
+        self.assertEqual(self.run_cli("ls", "--json", cwd=repo).returncode, 0)
+        self.assertEqual(len(self.read_wakes()), 1)
+        self.assertEqual(reap_project(proj, now=int(time.time()) + 5)["outbox_sent"], 0)
+        self.assertEqual(len(self.read_wakes()), 1)
+
+        # After STALE_SENDING_S the reaper recovers the stuck row and delivers again:
+        # at-least-once means the planner may see the same wake twice, with the same dedupe_key.
+        now = int(time.time())
+        rs = reap_project(proj, now=now + 61)
+        self.assertEqual(rs["outbox_sent"], 1)
+        wakes = self.read_wakes()
+        self.assertEqual(len(wakes), 2)
+        self.assertEqual(wakes[0]["message"], wakes[1]["message"])
+        self.assertIn(dedupe_key, wakes[1]["message"])
+        self.assertIn("delivery=at-least-once", wakes[1]["message"])
+        why_done = self._why(d["run_id"], repo)
+        kinds2 = [e["kind"] for e in why_done["timeline"]]
+        self.assertIn("outbox_recovered", kinds2)
+        self.assertEqual(kinds2.count("outbox_sent"), 1)
+        self.assertEqual(why_done["outbox"][0]["status"], "sent")
+        self.assertEqual(why_done["outbox"][0]["attempts"], 2)
+        self.assertIn("WAITING_PLANNER", why_done["derived"]["flags"])
+        # Sent rows are never delivered again, and the terminal state is recorded exactly once.
+        reap_project(proj, now=now + 300)
+        time.sleep(0.2)
+        self.assertEqual(len(self.read_wakes()), 2)
+        self.assertEqual(kinds2.count("attempt_finished"), 1)
+
     def test_waiting_planner_stalled_and_clear(self) -> None:
         repo = _init_git_repo(self.root / "stall")
-        self.assertEqual(self.run_cli("init", "--planner-grace", "5s", cwd=repo).returncode, 0)
+        self.assertEqual(self.run_cli("init", "--planner-grace", "1s", cwd=repo).returncode, 0)
         proj = get_project("stall")
         assert proj is not None
         prompt = self.root / "p.md"
         prompt.write_text("Stall test\n", encoding="utf-8")
 
-        self.run_cli("dispatch", "--to", "pull", "--from", "codex:ts", "--prompt-file", str(prompt), cwd=repo)
+        d = json.loads(self.run_cli("dispatch", "--to", "pull", "--from", "codex:ts", "--prompt-file", str(prompt), cwd=repo).stdout)
         c = json.loads(self.run_cli("claim", "--json", cwd=repo).stdout)
         self.run_cli("done", "--token", c["attempt_token"], "--status", "succeeded", cwd=repo)
+        self.wait_for(lambda: len(self.read_wakes()) == 1)
+        self.assertIn("WAITING_PLANNER", self._why(d["run_id"], repo)["derived"]["flags"])
 
-        future = int(time.time()) + 30
-        s1 = reap_project(proj, now=future)
+        time.sleep(1.15)
+        why_stalled = self._why(d["run_id"], repo)
+        self.assertEqual(why_stalled["derived"]["flags"], ["STALLED"])
+        self.assertTrue(why_stalled["derived"]["stalled"])
+        self.assertFalse(why_stalled["derived"]["stalled_alerted"])
+
+        s1 = reap_project(proj)
         self.assertEqual(s1["stalled_alerts"], 1)
         # Idempotent: second reap does not re-alert.
-        s2 = reap_project(proj, now=future + 30)
+        s2 = reap_project(proj)
         self.assertEqual(s2["stalled_alerts"], 0)
+        why_alerted = self._why(d["run_id"], repo)
+        self.assertTrue(why_alerted["derived"]["stalled_alerted"])
 
         # New dispatch from the same caller clears WAITING_PLANNER.
         self.run_cli("dispatch", "--to", "pull", "--from", "codex:ts", "--prompt-file", str(prompt), cwd=repo)
-        conn = connect_bus("stall")
-        cnt = conn.execute("SELECT COUNT(*) AS c FROM runs WHERE waiting_planner = 1").fetchone()["c"]
-        conn.close()
-        self.assertEqual(cnt, 0)
+        why_after = self._why(d["run_id"], repo)
+        self.assertFalse(why_after["derived"]["waiting_planner"])
+        self.assertFalse(why_after["derived"]["stalled"])
+        self.assertEqual(why_after["derived"]["flags"], [])
+        self.assertIn("planner_wait_cleared", [e["kind"] for e in why_after["timeline"]])
 
     def test_dsh_spawn_adapter_structured_only_and_retry_safety(self) -> None:
         repo = _init_git_repo(self.root / "dshproj")

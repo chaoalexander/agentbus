@@ -45,6 +45,7 @@ class DispatchPlan:
     permission_mode: str | None
     approval_policy: str | None
     lease_s: int
+    queue_timeout_s: int
     verify_cmd: str | None
     verify_timeout_s: int
     planner_grace_s: int
@@ -98,6 +99,7 @@ def run_dispatch_preflight(
     approval_policy: str | None,
     permission_mode: str | None,
     lease_raw: str | None,
+    queue_timeout_raw: str | None,
     verify_cmd: str | None,
     verify_timeout_raw: str | None,
     max_retries_override: int | None,
@@ -127,6 +129,11 @@ def run_dispatch_preflight(
 
     try:
         lease_s = parse_duration(lease_raw) if lease_raw else int(project.config["lease_s"])
+        queue_timeout_s = (
+            parse_duration(queue_timeout_raw)
+            if queue_timeout_raw
+            else int(project.config.get("queue_timeout_s", 3600))
+        )
         verify_timeout_s = (
             parse_duration(verify_timeout_raw)
             if verify_timeout_raw
@@ -237,6 +244,7 @@ def run_dispatch_preflight(
         permission_mode=eff_perm,
         approval_policy=eff_approval,
         lease_s=lease_s,
+        queue_timeout_s=queue_timeout_s,
         verify_cmd=verify_cmd,
         verify_timeout_s=verify_timeout_s,
         planner_grace_s=planner_grace_s,

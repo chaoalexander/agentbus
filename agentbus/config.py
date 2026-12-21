@@ -23,6 +23,7 @@ DEFAULT_PROJECT_CONFIG = {
     "dsh_permission_mode": "workspace-write",
     "dsh_approval_policy": "ask",
     "lease_s": 1800,
+    "queue_timeout_s": 3600,
     "verify_timeout_s": 600,
     "planner_grace_s": 600,
     "max_auto_retries": 1,
