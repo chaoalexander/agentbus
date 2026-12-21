@@ -2079,6 +2079,8 @@ raise SystemExit(1)
         # State dir MUST be added so headless workers can run `agentbus done`/write logs unattended.
         add_dirs_in_cmd = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--add-dir"]
         self.assertIn(str((self.home / "projects" / "modes").resolve()), add_dirs_in_cmd)
+        # The state root holds registry.sqlite (one level above the project state dir).
+        self.assertIn(str(self.home.resolve()), add_dirs_in_cmd)
         self.assertIn(str(self.fake_dsh), ds["spawn_command_shell"])
         self.assertEqual(json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)["runs"], [])
 

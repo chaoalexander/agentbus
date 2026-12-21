@@ -56,9 +56,10 @@ def build_dsh_argv(
 
     Kind `dsh-headless` adds the required `--add-dir` entries (project root, the
     agentbus per-project state dir so the worker can run `agentbus done` and
-    write logs, plus git common dir when it lives outside the root) and
-    `--session-id` before the trailing `-` stdin sentinel when the template did
-    not already include them.
+    write logs, the agentbus state root containing `registry.sqlite` so the
+    worker can read the global registry, plus git common dir when it lives
+    outside the root) and `--session-id` before the trailing `-` stdin sentinel
+    when the template did not already include them.
     """
     if adapter.kind != "dsh-headless":
         raise ValueError(f"unsupported dsh spawn adapter kind: {adapter.kind!r}")
@@ -67,6 +68,10 @@ def build_dsh_argv(
         state_str = str(state_dir)
         if state_str not in add_dirs:
             add_dirs.append(state_str)
+        # project state dir is <agentbus-home>/projects/<id>; its grandparent is <agentbus-home> (registry.sqlite).
+        state_root = str(state_dir.parent.parent)
+        if state_root not in add_dirs:
+            add_dirs.append(state_root)
     common_str = str(git_common_dir)
     try:
         git_common_dir.relative_to(project_root)

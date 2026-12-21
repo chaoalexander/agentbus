@@ -56,3 +56,8 @@ args = [
 # Host API (also used by `dispatch --mode host` to inject the task prompt with its attempt token).
 [agents.dsh.send]
 kind = "dsh-host"
+
+# Any other agent can be declared through the same table without Python changes.
+# OpenCode is verified in pull mode (manual claim from an OpenCode session/CLI):
+# [agents.opencode]
+# mode = "pull"
