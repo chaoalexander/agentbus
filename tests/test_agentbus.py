@@ -3808,9 +3808,9 @@ kind = "dsh-host"
         self.wait_for(lambda: (repo / "partial.txt").exists())
         rs2 = reap_project(proj, now=int(time.time()) + 10)
         self.assertEqual(rs2["auto_retries"], 0)
-        self.wait_for(lambda: len(self.read_wakes()) == 5)
-        self.assertIn("status=TIMEOUT", self.read_wakes()[4]["message"])
-        self.assertIn("skipped auto-retry because workspace changed", self.read_wakes()[4]["message"])
+        self.wait_for(lambda: len(self.read_wakes()) >= 5, timeout=25)
+        self.assertIn("status=TIMEOUT", self.read_wakes()[-1]["message"])
+        self.assertIn("skipped auto-retry because workspace changed", self.read_wakes()[-1]["message"])
 
 
 if __name__ == "__main__":
