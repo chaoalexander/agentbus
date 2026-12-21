@@ -13,7 +13,7 @@ from typing import Any
 from ..adapters import dsh_host
 from ..adapters.codex import codex_desktop_window_count
 from ..adapters.dsh import build_dsh_prompt, spawn_dsh_wrapper_detached
-from ..config import project_logs_dir, project_prompts_dir, write_private_file
+from ..config import project_logs_dir, project_prompts_dir, split_dsh_model, write_private_file
 from ..events import derive_run_status, log_event
 from ..explain import _fmt_ts, _print_json
 from ..gitinfo import snapshot_git
@@ -65,6 +65,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         prompt_file=prompt_file,
         caller_raw=args.caller,
         model=args.model,
+        reasoning_effort=args.reasoning_effort,
         profile=args.profile,
         dsh_session_id=args.session_id,
         approval_policy=args.approval_policy,
@@ -102,6 +103,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "planner_may_be_closed": planner_may_be_closed,
             "planner_window_count": window_count,
             "caller": f"{plan.caller_agent}:{plan.caller_session_id}",
+            "target_model": plan.target_model,
+            "target_reasoning_effort": plan.target_reasoning_effort,
             "lease_s": plan.lease_s,
             "queue_timeout_s": plan.queue_timeout_s,
             "verify_cmd": plan.verify_cmd,
@@ -124,6 +127,9 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 notice = _host_match_notice(plan.host_session_match)
                 if notice:
                     print(notice, file=sys.stderr)
+            if plan.target_model:
+                hp, hm = split_dsh_model(plan.target_model)
+                dry["host_model"] = {"provider": hp, "model": hm, "reasoning_effort": plan.target_reasoning_effort}
             dry["host_request"] = {
                 "endpoint": "POST /api/session/prompt",
                 "session_id": plan.host_session or "<created at dispatch>",
@@ -141,6 +147,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         return 0
 
     host_session = plan.host_session
+    host_model_selected = False
+    host_model_data: dict[str, Any] | None = None
     host_dedicated = False
     if mode == "host" and plan.host_create_new:
         created = dsh_host.create_session(str(proj.root_path))
@@ -162,6 +170,33 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 warnings=tuple(plan.warnings) + (degraded,),
                 host_session=None,
             )
+    if mode == "host" and host_session is not None:
+        assert plan.target_model is not None
+        provider, model_id = split_dsh_model(plan.target_model)
+        sel = dsh_host.select_model(host_session, provider, model_id, plan.target_reasoning_effort)
+        if sel.ok:
+            host_model_selected = True
+            host_model_data = {
+                "session_id": host_session,
+                "provider": provider,
+                "model": model_id,
+                "model_spec": plan.target_model,
+                "reasoning_effort": plan.target_reasoning_effort,
+                "selected": (sel.diagnostics or {}).get("selected"),
+            }
+        else:
+            detail = f"{sel.kind}: {sel.detail}"
+            not_found = "session/not-found" in detail
+            if host_dedicated or sel.kind == "api" or not_found:
+                code = "host_session_not_found" if not_found else "host_model_select_failed"
+                raise PreflightError(
+                    code,
+                    f"cannot apply model {plan.target_model} (reasoning={plan.target_reasoning_effort}) "
+                    f"to host session '{host_session}': {detail}",
+                    fix_command=(
+                        "omit --session so agentbus creates a dedicated session, or pick a live DSH session / valid --model"
+                    ),
+                )
 
     now = int(time.time())
     caller_ident = f"{plan.caller_agent}:{plan.caller_session_id}"
@@ -212,12 +247,12 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 """
                 INSERT INTO runs (
                   run_id, project_id, caller_agent, caller_session_id, caller_cwd,
-                  target_agent, target_profile, target_model, dsh_session_id,
+                  target_agent, target_profile, target_model, target_reasoning_effort, dsh_session_id,
                   permission_mode, approval_policy, prompt_path,
                   verify_cmd, verify_timeout_s, lease_s, queue_timeout_s, planner_grace_s,
                   max_auto_retries, auto_retries_used, state, active_attempt_id,
                   parent_run_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -228,6 +263,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                     plan.target_agent,
                     plan.target_profile,
                     plan.target_model,
+                    plan.target_reasoning_effort,
                     session_id_for_run,
                     plan.permission_mode,
                     plan.approval_policy,
@@ -300,6 +336,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                     "parent_run_id": args.retry_of,
                     "queued_until": queued_until,
                     "target_profile": plan.target_profile,
+                    "target_model": plan.target_model,
+                    "target_reasoning_effort": plan.target_reasoning_effort,
                     "approval_policy": plan.approval_policy,
                     "permission_mode": plan.permission_mode,
                     "requested_mode": plan.requested_mode,
@@ -384,6 +422,22 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             notice = _host_match_notice(plan.host_session_match)
             if notice:
                 print(notice, file=sys.stderr)
+        if host_model_data is not None:
+            mconn = connect_bus(proj.project_id)
+            try:
+                mconn.execute("BEGIN IMMEDIATE")
+                log_event(
+                    mconn,
+                    kind="host_model_selected",
+                    run_id=run_id,
+                    attempt_id=attempt_id,
+                    actor="host",
+                    data=host_model_data,
+                    ts=int(time.time()),
+                )
+                mconn.execute("COMMIT")
+            finally:
+                mconn.close()
         rename_result: dict[str, Any] | None = None
         if host_dedicated:
             rr = dsh_host.rename_session(host_session, run_id)
@@ -465,6 +519,9 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         if host_dedicated:
             host_out["host_session_dedicated"] = True
             host_out["host_session_title"] = run_id
+        host_out["host_model_selected"] = host_model_selected
+        if host_model_data is not None:
+            host_out["host_model"] = host_model_data
         if rename_result is not None:
             host_out["host_session_rename"] = rename_result
         if host_delivery == "fallback":
@@ -516,6 +573,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         "degraded": plan.degraded,
         "target_agent": plan.target_agent,
         "target_profile": plan.target_profile,
+        "target_model": plan.target_model,
+        "target_reasoning_effort": plan.target_reasoning_effort,
         "caller": f"{plan.caller_agent}:{plan.caller_session_id}",
         "lease_s": plan.lease_s,
         "queue_timeout_s": plan.queue_timeout_s,
@@ -554,7 +613,8 @@ def register(sub) -> None:
     p.add_argument("--mode", choices=("pull", "spawn", "host"), help="Override the agent's configured mode (pull is default).")
     p.add_argument("--prompt-file", required=True, help="Path to markdown/text task prompt.")
     p.add_argument("--from", dest="caller", help="Caller session, e.g. codex:<thread-uuid> (auto-detects CODEX_THREAD_ID / AGENTBUS_CALLER).")
-    p.add_argument("--model", help="Rejected for dsh (headless CLI has no --model flag).")
+    p.add_argument("--model", help="DSH model as provider/model (or bare model with provider opencode-go); default opencode-go/deepseek-v4.1-flash.")
+    p.add_argument("--reasoning-effort", help="DSH reasoning effort (minimal|low|medium|high|xhigh|max); default high.")
     p.add_argument("--profile", help="DSH profile (must match pinned profile).")
     p.add_argument("--session", "--session-id", dest="session_id", help="Target DSH session ID (host: injected into it; spawn: adopted headless session).")
     p.add_argument("--match-cwd", action="store_true", help="Host mode: auto-match an existing session by cwd instead of creating a dedicated session.")

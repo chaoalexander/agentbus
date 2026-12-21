@@ -10,7 +10,14 @@ from .adapters import dsh_host
 from .adapters.codex import resolve_codex_bin
 from .adapters.dsh import build_dsh_argv, resolve_dsh_bin, verify_dsh_profile
 from .agents import AgentsConfig, AgentsConfigError, load_agents_config
-from .config import parse_duration, project_dir
+from .config import (
+    DEFAULT_DSH_MODEL,
+    DEFAULT_DSH_REASONING_EFFORT,
+    REASONING_EFFORT_CHOICES,
+    parse_duration,
+    project_dir,
+    split_dsh_model,
+)
 from .dsh_sessions import find_agent_preset_event
 from .registry import ProjectRecord
 
@@ -44,6 +51,7 @@ class DispatchPlan:
     warnings: tuple[str, ...]
     target_profile: str | None
     target_model: str | None
+    target_reasoning_effort: str | None
     caller_agent: str
     caller_session_id: str
     caller_cwd: str
@@ -174,6 +182,7 @@ def run_dispatch_preflight(
     mode: str | None = None,
     match_host_cwd: bool = False,
     check_live_codex: bool = True,
+    reasoning_effort: str | None = None,
 ) -> DispatchPlan:
     agents_cfg = _load_agents_or_raise()
     target = target_agent.strip().lower()
@@ -287,8 +296,32 @@ def run_dispatch_preflight(
                 details={"checked": codex_notes},
             )
 
+    def _dsh_model_selection() -> tuple[str, str]:
+        raw = model if model is not None else str(project.config.get("dsh_model") or DEFAULT_DSH_MODEL)
+        try:
+            provider, model_id = split_dsh_model(raw)
+        except ValueError as exc:
+            raise PreflightError(
+                "invalid_model",
+                str(exc),
+                fix_command=f"--model {DEFAULT_DSH_MODEL}",
+            ) from exc
+        effort = (
+            reasoning_effort
+            if reasoning_effort is not None
+            else str(project.config.get("dsh_reasoning_effort") or DEFAULT_DSH_REASONING_EFFORT)
+        ).strip().lower()
+        if effort not in REASONING_EFFORT_CHOICES:
+            raise PreflightError(
+                "invalid_reasoning_effort",
+                f"invalid --reasoning-effort {effort!r}; choices: {', '.join(REASONING_EFFORT_CHOICES)}",
+                fix_command="--reasoning-effort high",
+            )
+        return f"{provider}/{model_id}", effort
+
     target_profile: str | None = None
-    target_model: str | None = model
+    target_model: str | None = None
+    target_reasoning_effort: str | None = None
     resolved_dsh: str | None = None
     eff_perm: str | None = None
     eff_approval: str | None = None
@@ -300,17 +333,7 @@ def run_dispatch_preflight(
     if dispatch_mode == "spawn":
         spec = agents_cfg.get(target)
         assert spec is not None and spec.spawn is not None
-        if model is not None:
-            pinned = project.config.get("dsh_profile", "headless")
-            raise PreflightError(
-                "model_flag_unsupported",
-                "DSH headless CLI has no --model flag; model selection is pinned via profile, so --model is rejected",
-                fix_command=(
-                    f"agentbus dispatch --project {project.project_id} --to {target} --mode spawn "
-                    f"--profile {pinned} --from {caller_agent}:{caller_session_id} "
-                    f"--prompt-file {prompt_file}"
-                ),
-            )
+        target_model, target_reasoning_effort = _dsh_model_selection()
         pinned = str(project.config.get("dsh_profile", "headless"))
         allowed = list(project.config.get("dsh_allowed_profiles") or [pinned])
         chosen_profile = (profile or pinned).strip()
@@ -345,7 +368,6 @@ def run_dispatch_preflight(
                 fix_command=f"verify `{resolved_dsh} --profile {chosen_profile} --help`",
             )
         target_profile = chosen_profile
-        target_model = None
         eff_perm = permission_mode or str(project.config.get("dsh_permission_mode", "workspace-write"))
         eff_approval = approval_policy or str(project.config.get("dsh_approval_policy", "ask"))
         if eff_approval not in ("ask", "never"):
@@ -400,7 +422,6 @@ def run_dispatch_preflight(
         # Host mode injects the prompt (with attempt token embedded) into an
         # existing desktop session via the optional dsh-host send adapter.
         for name, value in (
-            ("--model", model),
             ("--profile", profile),
             ("--permission-mode", permission_mode),
             ("--approval-policy", approval_policy),
@@ -409,8 +430,9 @@ def run_dispatch_preflight(
                 raise PreflightError(
                     "spawn_flag_unused",
                     f"{name} is only valid when dispatch mode is spawn",
-                    fix_command="drop spawn-only flags for host mode (only --session and --lease apply)",
+                    fix_command="drop spawn-only flags for host mode (only --session, --model, --reasoning-effort and --lease apply)",
                 )
+        target_model, target_reasoning_effort = _dsh_model_selection()
         host_session = (dsh_session_id or "").strip() or None
         if host_session is None and not match_host_cwd:
             # Default host mode: create a dedicated desktop session at dispatch time
@@ -519,6 +541,7 @@ def run_dispatch_preflight(
                 (name, val)
                 for name, val in (
                     ("--model", model),
+                    ("--reasoning-effort", reasoning_effort),
                     ("--permission-mode", permission_mode),
                     ("--approval-policy", approval_policy),
                 )
@@ -530,8 +553,8 @@ def run_dispatch_preflight(
             extra = f"; {degraded}" if degraded else ""
             raise PreflightError(
                 "spawn_flag_unused",
-                f"{spawn_flag[0]} is only valid when dispatch mode is spawn{extra}",
-                fix_command="use --mode spawn with a configured spawn adapter, or drop spawn-only flags for pull mode",
+                f"{spawn_flag[0]} is only valid in spawn or host mode{extra}",
+                fix_command="use --mode spawn/--mode host with a configured adapter, or drop model/spawn flags for pull mode",
             )
 
     return DispatchPlan(
@@ -542,6 +565,7 @@ def run_dispatch_preflight(
         warnings=tuple(warnings),
         target_profile=target_profile,
         target_model=target_model,
+        target_reasoning_effort=target_reasoning_effort,
         caller_agent=caller_agent,
         caller_session_id=caller_session_id,
         caller_cwd=str(cwd.resolve()),

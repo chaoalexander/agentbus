@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS runs (
   target_agent      TEXT NOT NULL,
   target_profile    TEXT,
   target_model      TEXT,
+  target_reasoning_effort TEXT,
   dsh_session_id    TEXT,
   permission_mode   TEXT,
   approval_policy   TEXT,
@@ -154,6 +155,8 @@ def _migrate_bus(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE runs ADD COLUMN queue_timeout_s INTEGER NOT NULL DEFAULT 3600")
         if "last_wake_info" not in run_cols:
             conn.execute("ALTER TABLE runs ADD COLUMN last_wake_info TEXT")
+        if "target_reasoning_effort" not in run_cols:
+            conn.execute("ALTER TABLE runs ADD COLUMN target_reasoning_effort TEXT")
         att_cols = _table_columns(conn, "attempts")
         if "queued_until" not in att_cols:
             conn.execute("ALTER TABLE attempts ADD COLUMN queued_until INTEGER")

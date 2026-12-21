@@ -9,7 +9,15 @@ from pathlib import Path
 from typing import Any
 
 from ..agents import AgentsConfigError, SpawnAdapter, load_agents_config, render_argv
-from ..config import ensure_private_dir, project_dir, project_logs_dir, write_private_file
+from ..config import (
+    DEFAULT_DSH_MODEL,
+    DEFAULT_DSH_REASONING_EFFORT,
+    ensure_private_dir,
+    project_dir,
+    project_logs_dir,
+    split_dsh_model,
+    write_private_file,
+)
 from ..dsh_sessions import find_agent_preset_event
 from ..events import TERMINAL_ATTEMPT_STATES, log_event
 from ..gitinfo import snapshot_git
@@ -50,6 +58,7 @@ def build_dsh_argv(
     git_common_dir: Path,
     dsh_session_id: str | None,
     state_dir: Path | None = None,
+    model_patch: Path | None = None,
 ) -> tuple[list[str], list[str]]:
     """
     Render the declarative `spawn` adapter template into the real DSH argv.
@@ -87,6 +96,13 @@ def build_dsh_argv(
         "session_id": dsh_session_id or "",
     }
     args = render_argv(adapter.args, values)
+    if model_patch is not None:
+        patch_args = ["--patch", str(model_patch)]
+        if "--profile" in args:
+            at = args.index("--profile") + 2
+            args = args[:at] + patch_args + args[at:]
+        else:
+            args = patch_args + args
     existing_add_dirs: set[str] = set()
     for i, tok in enumerate(args):
         if tok == "--add-dir" and i + 1 < len(args):
@@ -342,6 +358,27 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
         perm_mode = run_row["permission_mode"] or proj.config.get("dsh_permission_mode") or "workspace-write"
         approval_policy = run_row["approval_policy"] or proj.config.get("dsh_approval_policy") or "ask"
 
+        model_spec = run_row["target_model"] or DEFAULT_DSH_MODEL
+        try:
+            model_provider, model_id = split_dsh_model(str(model_spec))
+        except ValueError as exc:
+            return _fail_spawn(f"invalid DSH model configuration: {exc}", "spawn_adapter_invalid")
+        model_effort = (
+            (run_row["target_reasoning_effort"] if "target_reasoning_effort" in run_row.keys() else None)
+            or DEFAULT_DSH_REASONING_EFFORT
+        )
+        model_patch = logs_dir / f"{attempt_id}.model.yml"
+        write_private_file(
+            model_patch,
+            "# agentbus per-attempt model override (generated; do not edit)\n"
+            "- id: agent-default-model\n"
+            "  config:\n"
+            f"    provider: {json.dumps(model_provider)}\n"
+            f"    model: {json.dumps(model_id)}\n"
+            f"    reasoningEffort: {json.dumps(str(model_effort))}\n"
+            "- id: credentials\n"
+            "  disabled: false\n",
+        )
         try:
             cmd, add_dirs = build_dsh_argv(
                 adapter=spawn_adapter,
@@ -353,6 +390,7 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
                 git_common_dir=proj.git_common_dir,
                 dsh_session_id=run_row["dsh_session_id"],
                 state_dir=project_dir(project_id),
+                model_patch=model_patch,
             )
         except (AgentsConfigError, ValueError) as exc:
             return _fail_spawn(f"failed to render spawn adapter command: {exc}", "spawn_adapter_invalid")
@@ -377,6 +415,11 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
             "profile": profile,
             "permission_mode": perm_mode,
             "approval_policy": approval_policy,
+            "target_model": f"{model_provider}/{model_id}",
+            "model_provider": model_provider,
+            "model_id": model_id,
+            "reasoning_effort": str(model_effort),
+            "model_patch": str(model_patch),
             "add_dirs": add_dirs,
             "started_at": now,
             "start_head_sha": start_snap.head_sha,

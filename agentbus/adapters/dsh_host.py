@@ -418,6 +418,27 @@ def archive_session(
     return SendResult(False, res.kind, res.detail, session_id, diagnostics=res.diagnostics)
 
 
+def select_model(
+    session_id: str,
+    provider: str,
+    model: str,
+    reasoning_effort: str | None = None,
+    log: Callable[[str], None] = lambda _: None,
+) -> SendResult:
+    """Set the Session-local provider/model/reasoning effort before prompting."""
+    req: dict[str, Any] = {"sessionId": session_id, "provider": provider, "model": model}
+    if reasoning_effort:
+        req["reasoningEffort"] = reasoning_effort
+    res = _call_rpc("session/selectModel", {"request": req}, log)
+    if res.ok:
+        value = res.diagnostics.get("value") or {}
+        return SendResult(
+            True, "ok", "selected", session_id,
+            diagnostics={"port": res.diagnostics.get("port"), "selected": value.get("selected") if isinstance(value, dict) else None},
+        )
+    return SendResult(False, res.kind, res.detail, session_id, diagnostics=res.diagnostics)
+
+
 def capture_baseline(
     session_id: str, log: Callable[[str], None] = lambda _: None
 ) -> dict[str, Any] | None:

@@ -9,11 +9,36 @@ REAPER_LABEL = "com.agentbus.reap"
 REAPER_PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{REAPER_LABEL}.plist"
 REAPER_INTERVAL_S = 30
 
+DEFAULT_DSH_PROVIDER = "opencode-go"
+DEFAULT_DSH_MODEL_ID = "deepseek-v4.1-flash"
+DEFAULT_DSH_MODEL = f"{DEFAULT_DSH_PROVIDER}/{DEFAULT_DSH_MODEL_ID}"
+DEFAULT_DSH_REASONING_EFFORT = "high"
+REASONING_EFFORT_CHOICES = ("minimal", "low", "medium", "high", "xhigh", "max")
+_MODEL_PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def split_dsh_model(spec: str) -> tuple[str, str]:
+    """Parse 'provider/model' (bare model uses the default provider) and validate safe tokens."""
+    text = (spec or "").strip()
+    if "/" in text:
+        provider, model = text.split("/", 1)
+    else:
+        provider, model = DEFAULT_DSH_PROVIDER, text
+    provider, model = provider.strip(), model.strip()
+    if not provider or not model or not _MODEL_PART_RE.match(provider) or not _MODEL_PART_RE.match(model):
+        raise ValueError(
+            f"invalid DSH model {spec!r}; expected provider/model (e.g. {DEFAULT_DSH_MODEL})"
+        )
+    return provider, model
+
+
 DEFAULT_PROJECT_CONFIG = {
     "dsh_profile": "headless",
     "dsh_allowed_profiles": ["headless"],
     "dsh_permission_mode": "workspace-write",
     "dsh_approval_policy": "ask",
+    "dsh_model": DEFAULT_DSH_MODEL,
+    "dsh_reasoning_effort": DEFAULT_DSH_REASONING_EFFORT,
     "lease_s": 1800,
     "queue_timeout_s": 3600,
     "verify_timeout_s": 600,

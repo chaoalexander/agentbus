@@ -139,7 +139,7 @@ This is an operating precondition, not an optional nicety:
 
 - **Opt-in only, never default or the only delivery path.** Every agent defaults to `pull`; host delivery requires `--mode host` or `mode = "host"` in `agents.toml`. If host lookup/session creation/injection fails, dispatch degrades to pull or notification + pasteable text, and the run stays inspectable.
 - **Reads local credentials at call time.** The loopback Host cookie is derived on demand from `~/.dsh/.credentials.yaml` and never printed. Cookie/secret material does not appear in `--dry-run`, `why`, event data, fallback prompt files, reaper logs, or tracebacks. The optional connection cache `~/.agentbus/dsh_host.json` is `0600` and can be deleted at any time.
-- **Loopback only.** Only `127.0.0.1:<random port>` of the local DSH Desktop Host is contacted. It calls five session/workspace endpoints — `session/list`, `session/create`, `session/rename`, `session/prompt`, `workspace/archiveSession` — plus two read-only checks (`session/state`, `session/events`) to confirm a turn actually started. It **never calls `session/search`**.
+- **Loopback only.** Only `127.0.0.1:<random port>` of the local DSH Desktop Host is contacted. It calls six session/workspace endpoints — `session/list`, `session/create`, `session/selectModel`, `session/rename`, `session/prompt`, `workspace/archiveSession` — plus two read-only checks (`session/state`, `session/events`) to confirm a turn actually started. It **never calls `session/search`**.
 - **No outbound network.** Nothing is sent off-machine; discovery, credential derivation, and RPC stay local.
 - **Failures degrade.** App closed, no port, missing key, auth/API error, or no/multiple/stale (`updatedAt` > 24h) cwd match fail closed or degrade to notification + pasteable text. Default host dispatch creates a dedicated session titled with the run id (`session/create` + `session/rename`); accepting that dedicated run archives it best-effort (`workspace/archiveSession`, never blocks accept). Explicit `--session` and opt-in `--match-cwd` never archive.
 - **Acceptance is not consumption.** `session/prompt` returning `accepted: true` only marks a wake `dispatched`. Host consumption requires a new `turn/start` durable record after the pre-dispatch `session/state` cursor.
@@ -153,6 +153,7 @@ This is an operating precondition, not an optional nicety:
 - **`[agents.<id>.send]`**: wake delivery into an existing session: `kind = "codex-queue"` for Codex planner wakes, `kind = "dsh-host"` for the optional desktop Host adapter. Missing send adapter degrades wakes to notification + pasteable text (`MANUAL_WAKE`).
 - **One-way session ownership gate**: a DSH session messaged from GUI/Host records `agent-preset/selected` and can never be taken over by headless spawn. Spawn preflight scans `$DSH_HOME/sessions/*/<session-id>/session*.jsonl*` (including `.zstd`) and fails with `session_preset_locked` plus a manual pull/host fix command (never retry).
 - **Runtime binary discovery**: `AGENTBUS_CODEX_BIN` / `AGENTBUS_DSH_BIN` > project `init --codex-bin/--dsh-bin` > path-like `bin` in `agents.toml` > `PATH` > known app-bundle fallbacks. Explicit overrides fail closed.
+- **DSH model selection (Codex-decided)**: DSH dispatch defaults to `opencode-go/deepseek-v4.1-flash` (display name “DeepSeek V4.1 Flash 1214”) with `reasoningEffort=high`. Codex can override per dispatch with `--model provider/model` (or a bare model id with provider `opencode-go`) and `--reasoning-effort minimal|low|medium|high|xhigh|max`. Host mode applies it with `session/selectModel` (explicit dead sessions or invalid models fail fast before creating a run); spawn mode writes a `0600` per-attempt DSH `--patch` overlay so the headless worker uses the exact requested provider/model/effort.
 - **Zero-code agent declaration (OpenCode verified)**: `[agents.opencode] mode = "pull"` in `agents.toml` is a complete declarative integration. `dispatch --to opencode` works with zero Python changes; OpenCode claims with `agentbus claim --agent opencode`, runs the task, calls `done`, and the planner receives the wake. Automated spawn for non-DSH CLIs is intentionally not faked with a new adapter: current `spawn.kind = "dsh-headless"` injects DSH-specific `--add-dir` flags, so a generic spawn kind belongs in the configuration layer when a real need appears.
 
 ## Human command: `agentbus ls --watch`
@@ -172,7 +173,7 @@ Before building v0, we tested the installed CLIs on macOS:
 
 1. **Two `codex` binaries**: `~/.npm-global/bin/codex` lacked `queue`; the ChatGPT.app bundled CLI (`0.179.0-alpha.5.1`) has `queue --thread ... --message ... --resume`. `agentbus` probes candidates with `codex queue --help` and refuses unsupported ones.
 2. **`codex queue` is not delivery**: busy/idle loaded threads drain normally; `--resume` still exits `0` with a warning when it cannot resume (`Warning: message was queued, but could not resume thread ...`). Desktop app-server is stdio-only, with no connectable `--remote` control socket, so the CLI cannot force-load an unopened thread. agentbus measures local evidence instead (`rollout_advanced` strong, `queue_row_gone` weak) and surfaces `WAKE_UNCONSUMED` + retries.
-3. **`dsh --profile headless`**: no `--model` flag (model pinned by profile); exclusive `session.lock` failures are classified structurally; Electron `SecCodeCheckValidity` noise on stderr is ignored. A real worker could not read `~/.agentbus/registry.sqlite` until the state root was added to `--add-dir`.
+3. **`dsh --profile headless`**: the headless CLI itself has no `--model` flag; agentbus selects models by passing a per-attempt `--patch` overlay, with the headless profile defaulting to `opencode-go/deepseek-v4.1-flash` + `high` and credential resolution enabled. `session.lock` failures are classified structurally; Electron `SecCodeCheckValidity` noise on stderr is ignored. A real worker could not read `~/.agentbus/registry.sqlite` until the state root was added to `--add-dir`.
 
 ## Agents, modes, and adapters
 
@@ -217,7 +218,7 @@ AGENTBUS_LANG=zh agentbus ls --watch
 git clone https://github.com/chaoalexander/agentbus.git
 cd agentbus
 uv tool install --editable .      # or: python3 -m pip install -e .
-python3 -m unittest -v           # 41 tests; Linux + macOS
+python3 -m unittest -v           # 43 tests; Linux + macOS
 ```
 
 Preferred non-editable install for users: `pipx install git+https://github.com/chaoalexander/agentbus.git`. CI runs the test suite on Ubuntu and macOS with Python 3.11 and 3.13.

@@ -640,15 +640,34 @@ raise SystemExit(1)
         self.assertEqual(r.returncode, 2)
         self.assertEqual(json.loads(r.stderr)["error_code"], "missing_caller")
 
-        # --model rejected for DSH spawn!
+        # DSH model defaults and per-dispatch overrides are accepted in dry-run.
         r = self.run_cli(
-            "dispatch", "--to", "dsh", "--mode", "spawn", "--model", "deepseek-flash",
-            "--from", "codex:t1", "--prompt-file", str(prompt), cwd=repo,
+            "dispatch", "--to", "dsh", "--mode", "spawn", "--from", "codex:t1",
+            "--prompt-file", str(prompt), "--dry-run", cwd=repo,
         )
-        self.assertEqual(r.returncode, 2)
-        err = json.loads(r.stderr)
-        self.assertEqual(err["error_code"], "model_flag_unsupported")
-        self.assertIn("--profile headless", err["fix_command"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        mj = json.loads(r.stdout)
+        self.assertEqual((mj["target_model"], mj["target_reasoning_effort"]), ("opencode-go/deepseek-v4.1-flash", "high"))
+        r = self.run_cli(
+            "dispatch", "--to", "dsh", "--mode", "spawn", "--model", "qwen-server/qwen4-iq3xxs",
+            "--reasoning-effort", "xhigh", "--from", "codex:t1", "--prompt-file", str(prompt),
+            "--dry-run", cwd=repo,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        mj2 = json.loads(r.stdout)
+        self.assertEqual((mj2["target_model"], mj2["target_reasoning_effort"]), ("qwen-server/qwen4-iq3xxs", "xhigh"))
+        bad_eff = self.run_cli(
+            "dispatch", "--to", "dsh", "--mode", "spawn", "--reasoning-effort", "ultra",
+            "--from", "codex:t1", "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+        )
+        self.assertEqual(bad_eff.returncode, 2)
+        self.assertEqual(json.loads(bad_eff.stderr)["error_code"], "invalid_reasoning_effort")
+        bad_model = self.run_cli(
+            "dispatch", "--to", "dsh", "--mode", "spawn", "--model", "bad model",
+            "--from", "codex:t1", "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+        )
+        self.assertEqual(bad_model.returncode, 2)
+        self.assertEqual(json.loads(bad_model.stderr)["error_code"], "invalid_model")
 
         # desktop profile forbidden!
         r = self.run_cli(
@@ -2583,9 +2602,17 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
             dedicated_sent.append((session_id, text))
             return dsh_host.SendResult(True, "ok", "accepted", session_id, diagnostics={"port": 12345})
 
+        select_calls: list[tuple] = []
+
+        def fake_select(session_id, provider, model, reasoning_effort=None, log=None):
+            select_calls.append((session_id, provider, model, reasoning_effort))
+            return dsh_host.SendResult(True, "ok", "selected", session_id, diagnostics={"selected": {"provider": provider, "model": model, "reasoningEffort": reasoning_effort}})
+
         with mock.patch.object(
             dsh_host, "list_sessions", side_effect=AssertionError("default host must not list sessions")
         ), mock.patch.object(dsh_host, "create_session", side_effect=fake_create), mock.patch.object(
+            dsh_host, "select_model", side_effect=fake_select
+        ), mock.patch.object(
             dsh_host, "rename_session", side_effect=fake_rename
         ), mock.patch.object(
             dsh_host, "archive_session", side_effect=fake_archive
@@ -2600,12 +2627,17 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
         self.assertTrue(adj["host_session_dedicated"])
         self.assertEqual(adj["host_session_title"], adj["run_id"])
         self.assertEqual(adj["host_session_rename"]["ok"], True)
+        self.assertEqual(adj["target_model"], "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(adj["target_reasoning_effort"], "high")
+        self.assertTrue(adj["host_model_selected"])
+        self.assertEqual(select_calls, [("s-dedicated", "opencode-go", "deepseek-v4.1-flash", "high")])
         self.assertEqual(created_calls, [repo_cwd])
         self.assertEqual(renamed_calls, [("s-dedicated", adj["run_id"])])
         self.assertEqual(dedicated_sent[0][0], "s-dedicated")
         why_new = self._why(adj["run_id"], repo)
         kinds_new = [e["kind"] for e in why_new["timeline"]]
         self.assertIn("host_session_renamed", kinds_new)
+        self.assertIn("host_model_selected", kinds_new)
         rd_new = [e for e in why_new["timeline"] if e["kind"] == "run_dispatched"][-1]
         self.assertTrue(rd_new["data"]["host_session_dedicated"])
         # terminal + accept -> archive, note recorded.
@@ -2657,9 +2689,17 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
             sent_calls.append((session_id, text))
             return dsh_host.SendResult(True, "ok", "accepted", session_id, diagnostics={"port": 12345})
 
+        explicit_selects: list[tuple] = []
+
+        def fake_select_explicit(session_id, provider, model, reasoning_effort=None, log=None):
+            explicit_selects.append((session_id, provider, model, reasoning_effort))
+            return dsh_host.SendResult(True, "ok", "selected", session_id, diagnostics={"selected": {"provider": provider, "model": model, "reasoningEffort": reasoning_effort}})
+
         with mock.patch.object(
             dsh_host, "list_sessions", side_effect=AssertionError("explicit --session must not list")
-        ), mock.patch.object(dsh_host, "send_prompt", side_effect=fake_send):
+        ), mock.patch.object(dsh_host, "select_model", side_effect=fake_select_explicit), mock.patch.object(
+            dsh_host, "send_prompt", side_effect=fake_send
+        ):
             disp = self.invoke_main(
                 "dispatch", "--to", "dsh", "--mode", "host", "--session", "s-explicit",
                 "--from", "codex:th", "--prompt-file", str(prompt), cwd=repo,
@@ -2669,6 +2709,7 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
         self.assertEqual(dj2["state"], "running")
         self.assertEqual(dj2["host_delivery"], "sent")
         self.assertEqual(dj2["host_session_id"], "s-explicit")
+        self.assertEqual(explicit_selects, [("s-explicit", "opencode-go", "deepseek-v4.1-flash", "high")])
         self.assertEqual(len(sent_calls), 1)
         self.assertEqual(sent_calls[0][0], "s-explicit")
         injected = sent_calls[0][1]
@@ -2714,7 +2755,9 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
                 fallback_text=f"[agentbus] DSH fallback for {session_id}:\n{text}",
             )
 
-        with mock.patch.object(dsh_host, "send_prompt", side_effect=fake_fail):
+        with mock.patch.object(
+            dsh_host, "select_model", return_value=dsh_host.SendResult(True, "ok", "selected", "s-offline")
+        ), mock.patch.object(dsh_host, "send_prompt", side_effect=fake_fail):
             fb_disp = self.invoke_main(
                 "dispatch", "--to", "dsh", "--mode", "host", "--session", "s-offline",
                 "--from", "codex:th", "--prompt-file", str(prompt), cwd=repo,
@@ -2743,13 +2786,22 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
         )
         self.assertEqual(done_fb.returncode, 0, done_fb.stderr)
 
-        # host mode rejects spawn-only flags.
+        # host mode rejects spawn-only flags (profile/permission/approval), but accepts model/effort.
         bad_flag = self.invoke_main(
-            "dispatch", "--to", "dsh", "--mode", "host", "--session", "s-x", "--model", "m",
+            "dispatch", "--to", "dsh", "--mode", "host", "--session", "s-x", "--profile", "headless",
             "--from", "codex:th", "--prompt-file", str(prompt), "--dry-run", cwd=repo,
         )
         self.assertEqual(bad_flag.returncode, 2)
         self.assertEqual(json.loads(bad_flag.stderr)["error_code"], "spawn_flag_unused")
+        host_model_dry = self.invoke_main(
+            "dispatch", "--to", "dsh", "--mode", "host", "--model", "opencode-go/deepseek-v4.1-flash-fast",
+            "--reasoning-effort", "max", "--from", "codex:th", "--prompt-file", str(prompt),
+            "--dry-run", cwd=repo,
+        )
+        self.assertEqual(host_model_dry.returncode, 0, host_model_dry.stderr)
+        hmd = json.loads(host_model_dry.stdout)
+        self.assertEqual((hmd["target_model"], hmd["target_reasoning_effort"]), ("opencode-go/deepseek-v4.1-flash-fast", "max"))
+        self.assertEqual(hmd["host_model"], {"provider": "opencode-go", "model": "deepseek-v4.1-flash-fast", "reasoning_effort": "max"})
 
         # Declarative per-agent mode=host works; missing [agents.dsh.send] degrades host -> pull.
         host_toml = self.root / "agents-host.toml"
@@ -3858,6 +3910,93 @@ kind = "dsh-host"
             self.assertIn("已排队", body)
             self.assertIn("agentbus claim --project langnotif", body)
 
+    def test_dsh_spawn_model_override_writes_per_attempt_patch(self) -> None:
+        repo = _init_git_repo(self.root / "spawnmodel")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        prompt = self.root / "sm.md"
+        prompt.write_text("Model override test\n", encoding="utf-8")
+        self.dsh_mode_file.write_text("missing_cred", encoding="utf-8")
+        res = self.run_cli(
+            "dispatch", "--to", "dsh", "--mode", "spawn", "--model", "qwen-server/qwen4-iq3xxs",
+            "--reasoning-effort", "xhigh", "--from", "codex:tsm", "--prompt-file", str(prompt), cwd=repo,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout)
+        self.assertEqual((out["target_model"], out["target_reasoning_effort"]), ("qwen-server/qwen4-iq3xxs", "xhigh"))
+        self.wait_for(lambda: len(self.read_wakes()) == 1)
+        cmd_log = json.loads(
+            (self.home / "projects" / "spawnmodel" / "logs" / f"{out['attempt_id']}.cmd.json").read_text()
+        )
+        self.assertEqual((cmd_log["target_model"], cmd_log["reasoning_effort"]), ("qwen-server/qwen4-iq3xxs", "xhigh"))
+        patch_text = Path(cmd_log["model_patch"]).read_text(encoding="utf-8")
+        self.assertIn('provider: "qwen-server"', patch_text)
+        self.assertIn('model: "qwen4-iq3xxs"', patch_text)
+        self.assertIn('reasoningEffort: "xhigh"', patch_text)
+        self.assertEqual(cmd_log["cmd"][cmd_log["cmd"].index("--patch") + 1], cmd_log["model_patch"])
+
+    def test_host_dispatch_invalid_session_and_model_fail_fast(self) -> None:
+        from unittest import mock
+        from agentbus.adapters import dsh_host
+
+        repo = _init_git_repo(self.root / "hostmodel")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        prompt = self.root / "hm.md"
+        prompt.write_text("Host model test\n", encoding="utf-8")
+
+        # Explicit dead session id (run 0010 case): selectModel returns session/not-found ->
+        # dispatch fails immediately instead of creating a running run that sits until lease timeout.
+        not_found = dsh_host.SendResult(
+            False, "api", 'http=200 session/not-found: session "dead-session" not found', "dead-session"
+        )
+        with mock.patch.object(dsh_host, "select_model", return_value=not_found) as m_sel, mock.patch.object(
+            dsh_host, "send_prompt", side_effect=AssertionError("must not send to missing session")
+        ):
+            bad = self.invoke_main(
+                "dispatch", "--to", "dsh", "--mode", "host", "--session", "dead-session",
+                "--from", "codex:thm", "--prompt-file", str(prompt), cwd=repo,
+            )
+        self.assertEqual(bad.returncode, 2)
+        berr = json.loads(bad.stderr)
+        self.assertEqual(berr["error_code"], "host_session_not_found")
+        self.assertIn("dead-session", berr["message"])
+        self.assertEqual(m_sel.call_count, 1)
+        self.assertEqual(json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)["runs"], [])
+
+        # Invalid model API error also fails fast with host_model_select_failed.
+        bad_model = dsh_host.SendResult(
+            False, "api", "http=200 session/model-unavailable: unknown model", "s-one"
+        )
+        with mock.patch.object(dsh_host, "select_model", return_value=bad_model), mock.patch.object(
+            dsh_host, "send_prompt", side_effect=AssertionError("must not send with invalid model")
+        ):
+            res = self.invoke_main(
+                "dispatch", "--to", "dsh", "--mode", "host", "--session", "s-one",
+                "--model", "opencode-go/nope", "--reasoning-effort", "high",
+                "--from", "codex:thm", "--prompt-file", str(prompt), cwd=repo,
+            )
+        self.assertEqual(res.returncode, 2)
+        self.assertEqual(json.loads(res.stderr)["error_code"], "host_model_select_failed")
+        self.assertEqual(json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)["runs"], [])
+
+        # Host unavailable during pre-selection (not_running) keeps the old best-effort fallback path.
+        offline = dsh_host.SendResult(False, "not_running", "no app", "s-later")
+        sent: list[tuple[str, str]] = []
+
+        def fail_send(session_id, text, log=None):
+            return dsh_host.SendResult(False, "not_running", "no app", session_id, fallback_text="paste me")
+
+        with mock.patch.object(dsh_host, "select_model", return_value=offline), mock.patch.object(
+            dsh_host, "send_prompt", side_effect=fail_send
+        ):
+            ok_off = self.invoke_main(
+                "dispatch", "--to", "dsh", "--mode", "host", "--session", "s-later",
+                "--from", "codex:thm", "--prompt-file", str(prompt), cwd=repo,
+            )
+        self.assertEqual(ok_off.returncode, 0, ok_off.stderr)
+        offj = json.loads(ok_off.stdout)
+        self.assertEqual(offj["host_delivery"], "fallback")
+        self.assertFalse(offj["host_model_selected"])
+
     def test_credential_audit_cookie_and_secret_never_leak(self) -> None:
         from unittest import mock
         from agentbus.adapters import dsh_host
@@ -3921,6 +4060,12 @@ kind = "dsh-host"
         collected += [disp.stdout, disp.stderr]
 
         def fail_rpc(port, method, args, cookie, timeout=None):
+            if method == "session/selectModel":
+                return 200, {
+                    "type": "server-response",
+                    "rpcId": "r",
+                    "result": {"ok": True, "value": {"selected": {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "reasoningEffort": "high"}}},
+                }
             return 200, {
                 "type": "server-response",
                 "rpcId": "r",
@@ -4102,6 +4247,19 @@ kind = "dsh-host"
         self.assertIn(str((self.home / "projects" / "dshproj").resolve()), cmd_log["add_dirs"])
         self.assertEqual(cmd_log["permission_mode"], "workspace-write")
         self.assertEqual(cmd_log["approval_policy"], "ask")
+        self.assertEqual(cmd_log["target_model"], "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(cmd_log["reasoning_effort"], "high")
+        self.assertIn("--patch", cmd_log["cmd"])
+        patch_path = Path(cmd_log["model_patch"])
+        self.assertEqual(cmd_log["cmd"][cmd_log["cmd"].index("--patch") + 1], str(patch_path))
+        self.assertEqual(patch_path.stat().st_mode & 0o777, 0o600)
+        patch_text = patch_path.read_text(encoding="utf-8")
+        self.assertIn('provider: "opencode-go"', patch_text)
+        self.assertIn('model: "deepseek-v4.1-flash"', patch_text)
+        self.assertIn('reasoningEffort: "high"', patch_text)
+        self.assertIn("- id: credentials", patch_text)
+        run_row = connect_bus("dshproj").execute("SELECT * FROM runs WHERE run_id = ?", (d1["run_id"],)).fetchone()
+        self.assertEqual((run_row["target_model"], run_row["target_reasoning_effort"]), ("opencode-go/deepseek-v4.1-flash", "high"))
 
         # Mode B: session.lock JSON error without code -> classified as `unknown`, never guessed retryable.
         self.dsh_mode_file.write_text("session_locked", encoding="utf-8")
