@@ -9,7 +9,7 @@ from typing import Any
 from .events import TERMINAL_ATTEMPT_STATES, TERMINAL_RUN_STATES, derive_run_status
 from .registry import resolve_project
 from .store import connect_bus
-from .wake import format_wake_message
+from .wake import format_wake_message, reconcile_wake_state
 
 
 def _print_json(data: dict[str, Any], *, err: bool = False) -> None:
@@ -57,6 +57,24 @@ def _build_why_diagnosis(
     acceptance = derived.get("acceptance")
     acceptance_reason = derived.get("acceptance_reason")
 
+    if derived.get("waiting_consume") and active_attempt is not None:
+        reasons.append(
+            f"wake {derived['wake_id']} for {active_attempt['attempt_id']} was dispatched to codex thread "
+            f"{derived.get('wake_thread_id')} at {_fmt_ts(derived.get('wake_dispatched_at'))}; waiting for local "
+            f"consumption evidence before consume_due_at={_fmt_ts(derived.get('consume_due_at'))} "
+            "(queued row gone or rollout mtime/size advanced)"
+        )
+    if derived.get("wake_unconsumed") and active_attempt is not None:
+        reasons.append(
+            f"WAKE_UNCONSUMED: wake {derived['wake_id']} for {active_attempt['attempt_id']} was queued to codex "
+            f"thread {derived.get('wake_thread_id')} at {_fmt_ts(derived.get('wake_dispatched_at'))} but no "
+            f"consumption evidence by {_fmt_ts(derived.get('consume_due_at'))} (queued item still present or "
+            "rollout unchanged); the planner has NOT received it — open that thread (有消息等你打开) or it will be retried"
+        )
+        actions.append(
+            f"open codex thread {derived.get('wake_thread_id')} so its queued message is consumed (有消息等你打开)"
+        )
+
     if derived["queue_expired"] and active_attempt is not None:
         reasons.append(
             f"queued attempt {active_attempt['attempt_id']} passed queued_until={_fmt_ts(active_attempt['queued_until'])} "
@@ -81,13 +99,13 @@ def _build_why_diagnosis(
                 else "; STALLED alert not yet recorded (reaper will record it)"
             )
             reasons.append(
-                f"terminal wake {derived['wake_id']} for {active_attempt['attempt_id']} was delivered at "
+                f"terminal wake {derived['wake_id']} for {active_attempt['attempt_id']} was consumed at "
                 f"{_fmt_ts(derived['wake_delivered_at'])} but planner {caller} has not dispatched since; "
                 f"planner_grace_s={run['planner_grace_s']} elapsed (due {_fmt_ts(derived['planner_due_at'])}){alert_note}"
             )
         else:
             reasons.append(
-                f"terminal wake {derived['wake_id']} for {active_attempt['attempt_id']} was delivered at "
+                f"terminal wake {derived['wake_id']} for {active_attempt['attempt_id']} was consumed at "
                 f"{_fmt_ts(derived['wake_delivered_at'])}; waiting for planner {caller} to act within "
                 f"{run['planner_grace_s']}s (due {_fmt_ts(derived['planner_due_at'])})"
             )
@@ -133,16 +151,6 @@ def _build_why_diagnosis(
                 f"wake {last['wake_id']} is {last['status']} ({last['attempts']}/{last['max_attempts']} attempts, "
                 f"next_retry_at={_fmt_ts(last['next_retry_at'])}, last_error={last['last_error'] or 'none'})"
             )
-
-    if run.get("last_wake_warning"):
-        reasons.append(
-            f"last wake was accepted by codex but resume warned: {str(run['last_wake_warning'])[:180]}"
-        )
-    elif run.get("last_wake_info"):
-        reasons.append(
-            "last wake was accepted by codex; resume warning is informational only (a Codex Desktop "
-            f"app-server/daemon is running and drains the queue): {str(run['last_wake_info'])[:180]}"
-        )
 
     if active_attempt is not None:
         st = active_attempt["status"]
@@ -230,6 +238,7 @@ def _build_why_diagnosis(
 def _cmd_why(args: argparse.Namespace) -> int:
     proj = resolve_project(Path.cwd(), args.project)
     now = int(time.time())
+    reconcile_wake_state(proj.project_id, now=now)
     conn = connect_bus(proj.project_id)
     try:
         run_row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (args.run_id,)).fetchone()
@@ -284,6 +293,9 @@ def _cmd_why(args: argparse.Namespace) -> int:
                     "target_agent": ob["target_agent"],
                     "target_session_id": ob["target_session_id"],
                     "created_at": ob["created_at"],
+                    "wake_dispatched_at": ob["wake_dispatched_at"],
+                    "consume_due_at": ob["consume_due_at"],
+                    "consumed_at": ob["consumed_at"],
                     "paste_text": paste_text,
                 }
             )
@@ -338,12 +350,20 @@ def _cmd_why(args: argparse.Namespace) -> int:
             acc_line = f"acceptance: {derived['acceptance']}"
             if derived.get("acceptance_reason"):
                 acc_line += f" (reason: {derived['acceptance_reason']})"
+            if derived.get("acceptance_note"):
+                acc_line += f" (note: {derived['acceptance_note']})"
             print(acc_line)
         if derived["waiting_planner"]:
             print(
                 f"planner_wait: wake={derived['wake_id']} delivered={_fmt_ts(derived['wake_delivered_at'])} "
                 f"due={_fmt_ts(derived['planner_due_at'])} stalled={str(derived['stalled']).lower()} "
                 f"alerted={str(derived['stalled_alerted']).lower()}"
+            )
+        if derived.get("wake_dispatched_at") or derived.get("consume_due_at") or derived.get("consumed_at"):
+            print(
+                f"wake_clocks: dispatched={_fmt_ts(derived.get('wake_dispatched_at'))} "
+                f"consume_due={_fmt_ts(derived.get('consume_due_at'))} "
+                f"consumed={_fmt_ts(derived.get('consumed_at'))}"
             )
         if derived["queue_expired"]:
             print("queue_deadline: EXPIRED (reaper will record TIMEOUT / queue_timeout)")
@@ -375,7 +395,10 @@ def _cmd_why(args: argparse.Namespace) -> int:
             print(
                 f"  {ob['wake_id']}  {ob['event_type']}  status={ob['status']}  "
                 f"attempts={ob['attempts']}/{ob['max_attempts']}  "
-                f"sent_at={_fmt_ts(ob['sent_at'])}  next_retry_at={_fmt_ts(ob['next_retry_at'])}  "
+                f"dispatched_at={_fmt_ts(ob.get('wake_dispatched_at'))}  "
+                f"consume_due_at={_fmt_ts(ob.get('consume_due_at'))}  "
+                f"consumed_at={_fmt_ts(ob.get('consumed_at'))}  "
+                f"next_retry_at={_fmt_ts(ob['next_retry_at'])}  "
                 f"target={ob['target_agent']}:{ob['target_session_id']}"
             )
             if ob["last_error"]:

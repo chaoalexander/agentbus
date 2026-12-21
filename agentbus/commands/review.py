@@ -3,8 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 import argparse
+import json
 import time
 
+from ..adapters import dsh_host
 from ..events import TERMINAL_RUN_STATES, log_event
 from ..explain import _print_json
 from ..registry import resolve_project
@@ -15,6 +17,8 @@ def _review_run(args: argparse.Namespace, acceptance: str) -> int:
     proj = resolve_project(Path.cwd(), args.project)
     now = int(time.time())
     reason_raw = getattr(args, "reason", None)
+    note_raw = getattr(args, "note", None)
+    note: str | None = (note_raw or "").strip() or None
     if acceptance == "rejected":
         reason: str | None = (reason_raw or "").strip()
         if not reason:
@@ -94,6 +98,7 @@ def _review_run(args: argparse.Namespace, acceptance: str) -> int:
                 data={
                     "acceptance": acceptance,
                     "reason": reason,
+                    "note": note,
                     "previous_acceptance": previous,
                     "run_state": state,
                     "attempt_id": attempt_id,
@@ -117,11 +122,59 @@ def _review_run(args: argparse.Namespace, acceptance: str) -> int:
         "acceptance": acceptance,
         "previous_acceptance": previous,
         "reason": reason,
+        "note": note,
         "event_id": ev_id,
     }
+    if acceptance == "accepted":
+        archive = _archive_dedicated_host_session(proj, run_id, attempt_id, run_row["dsh_session_id"])
+        if archive is not None:
+            out["host_session_archive"] = archive
     out["accepted" if acceptance == "accepted" else "rejected"] = True
     _print_json(out)
     return 0
+
+
+def _archive_dedicated_host_session(proj, run_id: str, attempt_id: str | None, session_id: str | None) -> dict[str, Any] | None:
+    """Best-effort archive of a host-mode session created for this run (never fails accept)."""
+    if not session_id:
+        return None
+    conn = connect_bus(proj.project_id)
+    try:
+        row = conn.execute(
+            "SELECT data_json FROM events WHERE run_id = ? AND kind = 'run_dispatched' ORDER BY id DESC LIMIT 1",
+            (run_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    try:
+        data = json.loads(row["data_json"] or "{}")
+    except (TypeError, ValueError):
+        data = {}
+    if not data.get("host_session_dedicated"):
+        return None
+    try:
+        res = dsh_host.archive_session(session_id, stop_activity=False)
+    except Exception as exc:  # adapter contract says never raise; guard anyway
+        res = dsh_host.SendResult(False, "unexpected", str(exc)[:200])
+    archive = {"ok": res.ok, "kind": res.kind, "detail": res.detail, "session_id": session_id}
+    conn = connect_bus(proj.project_id)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        log_event(
+            conn,
+            kind="host_session_archived" if res.ok else "host_session_archive_failed",
+            run_id=run_id,
+            attempt_id=attempt_id,
+            actor="agentbus",
+            data=archive,
+            ts=int(time.time()),
+        )
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
+    return archive
 
 
 

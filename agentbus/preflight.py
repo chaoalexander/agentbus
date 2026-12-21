@@ -62,6 +62,7 @@ class DispatchPlan:
     agents_source: str = "builtin"
     host_session: str | None = None
     host_session_match: dict[str, Any] | None = None
+    host_create_new: bool = False
 
 
 def parse_caller(raw_caller: str | None) -> tuple[str, str]:
@@ -171,6 +172,7 @@ def run_dispatch_preflight(
     verify_timeout_raw: str | None,
     max_retries_override: int | None,
     mode: str | None = None,
+    match_host_cwd: bool = False,
     check_live_codex: bool = True,
 ) -> DispatchPlan:
     agents_cfg = _load_agents_or_raise()
@@ -293,6 +295,7 @@ def run_dispatch_preflight(
     spawn_command: list[str] | None = None
     host_session: str | None = None
     host_session_match: dict[str, Any] | None = None
+    host_create_new = False
 
     if dispatch_mode == "spawn":
         spec = agents_cfg.get(target)
@@ -409,7 +412,11 @@ def run_dispatch_preflight(
                     fix_command="drop spawn-only flags for host mode (only --session and --lease apply)",
                 )
         host_session = (dsh_session_id or "").strip() or None
-        if host_session is None:
+        if host_session is None and not match_host_cwd:
+            # Default host mode: create a dedicated desktop session at dispatch time
+            # (title = run_id). cwd matching is opt-in via --match-cwd.
+            host_create_new = True
+        elif host_session is None:
             listed = dsh_host.list_sessions()
             if not listed.ok:
                 dispatch_mode = "pull"
@@ -553,4 +560,5 @@ def run_dispatch_preflight(
         agents_source=agents_cfg.source,
         host_session=host_session,
         host_session_match=host_session_match,
+        host_create_new=host_create_new,
     )

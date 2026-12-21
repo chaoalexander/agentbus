@@ -90,6 +90,66 @@ def _row_to_project(row: sqlite3.Row) -> ProjectRecord:
     )
 
 
+PROJECT_MARKER_NAME = "agentbus.json"
+
+
+def project_marker_path(git_common_dir: Path) -> Path:
+    return Path(git_common_dir) / PROJECT_MARKER_NAME
+
+
+def read_project_marker(git_common_dir: Path) -> dict[str, Any] | None:
+    path = project_marker_path(git_common_dir)
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ProjectError(f"invalid project marker {path}: {exc} (fail-closed)") from exc
+    if not isinstance(raw, dict) or not isinstance(raw.get("project_id"), str) or not raw["project_id"].strip():
+        raise ProjectError(f"invalid project marker {path}: missing project_id (fail-closed)")
+    return raw
+
+
+def _write_project_marker(proj: ProjectRecord) -> None:
+    path = project_marker_path(proj.git_common_dir)
+    data = {
+        "version": 1,
+        "project_id": proj.project_id,
+        "root_path": str(proj.root_path),
+        "config": proj.config,
+        "created_at": proj.created_at,
+        "updated_at": proj.updated_at,
+    }
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, sort_keys=True, indent=2)
+            fh.write("\n")
+        os.replace(tmp, path)
+    except OSError as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise ProjectError(f"failed to write project marker {path}: {exc}") from exc
+
+
+def _project_from_marker(git_common_dir: Path, marker: dict[str, Any]) -> ProjectRecord:
+    raw_cfg = marker.get("config") if isinstance(marker.get("config"), dict) else {}
+    merged = dict(DEFAULT_PROJECT_CONFIG)
+    merged.update(raw_cfg)
+    now = int(time.time())
+    return ProjectRecord(
+        project_id=str(marker["project_id"]).strip(),
+        git_common_dir=Path(git_common_dir),
+        root_path=Path(str(marker.get("root_path") or Path(git_common_dir).parent)),
+        config=merged,
+        created_at=int(marker.get("created_at") or now),
+        updated_at=int(marker.get("updated_at") or now),
+    )
+
+
 def register_project(
     cwd: Path,
     project_id: str | None = None,
@@ -131,7 +191,9 @@ def register_project(
                 "SELECT * FROM projects WHERE project_id = ?", (existing["project_id"],)
             ).fetchone()
             conn.execute("COMMIT")
-            return _row_to_project(row), False
+            proj = _row_to_project(row)
+            _write_project_marker(proj)
+            return proj, False
 
         slug = normalize_project_id(project_id if project_id is not None else loc.main_root.name)
         clash = conn.execute(
@@ -154,7 +216,9 @@ def register_project(
         )
         row = conn.execute("SELECT * FROM projects WHERE project_id = ?", (slug,)).fetchone()
         conn.execute("COMMIT")
-        return _row_to_project(row), True
+        proj = _row_to_project(row)
+        _write_project_marker(proj)
+        return proj, True
     except Exception:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
@@ -184,31 +248,29 @@ def list_projects() -> list[ProjectRecord]:
 
 
 def resolve_project(cwd: Path, explicit_project: str | None = None) -> ProjectRecord:
-    """Resolve current project strictly (fail-closed on any ambiguity or unregistered dir)."""
-    chosen = explicit_project or os.environ.get("AGENTBUS_PROJECT")
-    if chosen:
-        proj = get_project(chosen.strip())
+    """Resolve project from cwd + <git-common-dir>/agentbus.json marker (no global registry read)."""
+    loc = resolve_git_location(cwd)
+    marker = read_project_marker(loc.git_common_dir) if loc is not None else None
+    chosen_raw = explicit_project or os.environ.get("AGENTBUS_PROJECT")
+    if chosen_raw:
+        chosen = chosen_raw.strip()
+        if marker is not None and marker["project_id"] == chosen:
+            assert loc is not None
+            return _project_from_marker(loc.git_common_dir, marker)
+        proj = get_project(chosen)
         if proj is None:
             raise ProjectError(
                 f"project '{chosen}' is not registered in {registry_db_path()} (fail-closed)"
             )
         return proj
 
-    loc = resolve_git_location(cwd)
     if loc is None:
         raise ProjectError(
             f"{cwd} is not inside a git repository and neither --project nor AGENTBUS_PROJECT is set (fail-closed)"
         )
-    common_str = str(loc.git_common_dir)
-    conn = _connect_registry()
-    try:
-        row = conn.execute(
-            "SELECT * FROM projects WHERE git_common_dir = ?", (common_str,)
-        ).fetchone()
-    finally:
-        conn.close()
-    if row is None:
+    if marker is None:
         raise ProjectError(
-            f"git repository {loc.main_root} ({common_str}) is not registered; run `agentbus init` first (fail-closed)"
+            f"git repository {loc.main_root} ({loc.git_common_dir}) is not initialized "
+            "(missing .git/agentbus.json marker); run `agentbus init` first (fail-closed)"
         )
-    return _row_to_project(row)
+    return _project_from_marker(loc.git_common_dir, marker)

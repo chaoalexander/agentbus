@@ -6,13 +6,22 @@ import time
 from typing import Any
 
 from .adapters import dsh_host
-from .adapters.codex import SendResult, codex_wake_consumer, resolve_codex_bin, send_with_adapter
+from .adapters.codex import (
+    SendResult,
+    capture_dispatch_baseline,
+    check_wake_consumption,
+    finalize_dispatch_meta,
+    resolve_codex_bin,
+    send_with_adapter,
+)
 from .agents import AgentsConfigError, load_agents_config
 from .events import log_event
 from .notify import notify
 from .store import connect_bus
 
 STALE_SENDING_S = 60
+CONSUME_DUE_S = 90
+UNCONSUMED_RETRY_S = 300
 
 
 def format_wake_message(payload: dict[str, Any]) -> str:
@@ -46,6 +55,17 @@ def format_wake_message(payload: dict[str, Any]) -> str:
 
 def _backoff_s(attempts: int) -> int:
     return min(300, 10 * (2 ** max(0, attempts - 1)))
+
+
+def _dispatch_meta(ob: Any) -> dict[str, Any]:
+    raw = ob["dispatch_meta_json"] if "dispatch_meta_json" in ob.keys() else None
+    if not raw:
+        return {}
+    try:
+        loaded = json.loads(raw)
+        return loaded if isinstance(loaded, dict) else {}
+    except (TypeError, json.JSONDecodeError):
+        return {}
 
 
 def _recover_stale_sending(conn, ts: int, project_id: str) -> None:
@@ -91,6 +111,136 @@ def _recover_stale_sending(conn, ts: int, project_id: str) -> None:
         raise
 
 
+def _reconcile_wake_state_conn(conn, project_id: str, ts: int) -> dict[str, int]:
+    """Measure dispatched wakes locally and transition consumed / unconsumed."""
+    stats = {"consumed": 0, "unconsumed": 0}
+    rows = conn.execute(
+        "SELECT * FROM outbox WHERE status IN ('dispatched', 'unconsumed') ORDER BY id ASC"
+    ).fetchall()
+    for ob in rows:
+        meta = _dispatch_meta(ob)
+        ev = check_wake_consumption(
+            thread_id=ob["target_session_id"],
+            wake_id=ob["wake_id"],
+            dispatch_meta=meta,
+        )
+        if ev["consumed"]:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    """
+                    UPDATE outbox
+                    SET status = 'consumed', consumed_at = ?, sent_at = COALESCE(sent_at, ?),
+                        sending_started_at = NULL
+                    WHERE id = ? AND status IN ('dispatched', 'unconsumed')
+                    """,
+                    (ts, ts, ob["id"]),
+                )
+                if cur.rowcount == 1:
+                    log_event(
+                        conn,
+                        kind="wake_consumed",
+                        run_id=ob["run_id"],
+                        attempt_id=ob["attempt_id"],
+                        actor="wake",
+                        data={
+                            "wake_id": ob["wake_id"],
+                            "thread_id": ob["target_session_id"],
+                            "evidence": ev.get("evidence"),
+                            "wake_dispatched_at": ob["wake_dispatched_at"],
+                            "consume_due_at": ob["consume_due_at"],
+                            "consumed_at": ts,
+                        },
+                        ts=ts,
+                    )
+                    conn.execute("COMMIT")
+                    stats["consumed"] += 1
+                else:
+                    conn.execute("ROLLBACK")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            continue
+
+        due = ob["consume_due_at"]
+        if ob["status"] == "dispatched" and due is not None and int(due) <= ts:
+            retry_at = ts + UNCONSUMED_RETRY_S
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                fresh = conn.execute("SELECT * FROM outbox WHERE id = ?", (ob["id"],)).fetchone()
+                if (
+                    fresh is None
+                    or fresh["status"] != "dispatched"
+                    or fresh["consume_due_at"] is None
+                    or int(fresh["consume_due_at"]) > ts
+                ):
+                    conn.execute("ROLLBACK")
+                    continue
+                prior = conn.execute(
+                    "SELECT 1 FROM events WHERE kind = 'wake_unconsumed' AND run_id = ? AND attempt_id = ? "
+                    "AND data_json LIKE ? LIMIT 1",
+                    (ob["run_id"], ob["attempt_id"], f'%{ob["wake_id"]}%'),
+                ).fetchone()
+                cur = conn.execute(
+                    """
+                    UPDATE outbox
+                    SET status = 'unconsumed', next_retry_at = ?,
+                        unconsumed_notified_at = COALESCE(unconsumed_notified_at, ?)
+                    WHERE id = ? AND status = 'dispatched'
+                    """,
+                    (retry_at, ts, ob["id"]),
+                )
+                if cur.rowcount != 1:
+                    conn.execute("ROLLBACK")
+                    continue
+                log_event(
+                    conn,
+                    kind="wake_unconsumed",
+                    run_id=ob["run_id"],
+                    attempt_id=ob["attempt_id"],
+                    actor="wake",
+                    data={
+                        "wake_id": ob["wake_id"],
+                        "thread_id": ob["target_session_id"],
+                        "wake_dispatched_at": ob["wake_dispatched_at"],
+                        "consume_due_at": due,
+                        "evidence": ev.get("evidence"),
+                        "queue_row_present_now": ev.get("queue_row_present_now"),
+                        "rollout_advanced": ev.get("rollout_advanced"),
+                        "retry_at": retry_at,
+                    },
+                    ts=ts,
+                )
+                conn.execute("COMMIT")
+                stats["unconsumed"] += 1
+                if prior is None:
+                    notify(
+                        f"agentbus [{project_id}] WAKE_UNCONSUMED",
+                        f"{ob['run_id']}: codex thread {ob['target_session_id']} 有消息等你打开 "
+                        f"(wake {ob['wake_id']} queued but not consumed by due)",
+                    )
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+    return stats
+
+
+def reconcile_wake_state(
+    project_id: str,
+    *,
+    now: int | None = None,
+) -> dict[str, int]:
+    """Zero-quota local check of dispatch clocks; transitions consumed/unconsumed."""
+    ts = int(time.time()) if now is None else now
+    conn = connect_bus(project_id)
+    try:
+        return _reconcile_wake_state_conn(conn, project_id, ts)
+    finally:
+        conn.close()
+
+
 def drain_outbox_for_project(
     project_id: str,
     codex_bin_cfg: str | None = None,
@@ -99,27 +249,32 @@ def drain_outbox_for_project(
     limit: int = 20,
 ) -> dict[str, int]:
     """
-    Opportunistically flush pending outbox rows OUTSIDE any DB transaction.
-    Delivery semantics are explicitly at-least-once; wake messages carry wake_id + run/attempt dedupe keys.
+    Opportunistically flush pending / retryable unconsumed outbox rows OUTSIDE any
+    DB transaction, then measure consumption evidence for dispatched wakes.
+
+    `codex queue` exiting 0 only means the message entered the queue. A wake is
+    `consumed` only when local evidence proves it (queued row gone or rollout
+    mtime/size advanced). Otherwise it becomes unconsumed and stays retryable.
     """
     ts = int(time.time()) if now is None else now
-    stats = {"sent": 0, "retried": 0, "dead": 0, "warned": 0, "info": 0, "manual": 0}
+    stats = {"dispatched": 0, "consumed": 0, "unconsumed": 0, "retried": 0, "dead": 0, "manual": 0}
 
     conn = connect_bus(project_id)
     try:
-        # Recover rows stuck in 'sending' if a previous sender crashed mid-delivery.
         _recover_stale_sending(conn, ts, project_id)
+        rec = _reconcile_wake_state_conn(conn, project_id, ts)
+        stats["consumed"] += rec["consumed"]
+        stats["unconsumed"] += rec["unconsumed"]
 
         rows = conn.execute(
             """
             SELECT id FROM outbox
-            WHERE status = 'pending' AND next_retry_at <= ?
+            WHERE status IN ('pending', 'unconsumed') AND next_retry_at <= ?
             ORDER BY id ASC
             LIMIT ?
             """,
             (ts, limit),
         ).fetchall()
-
         if not rows:
             return stats
 
@@ -142,8 +297,6 @@ def drain_outbox_for_project(
                 agent_spec = agents_cfg.get(item["target_agent"])
                 adapter = agent_spec.send if agent_spec is not None else None
                 if adapter is None:
-                    # Degrade: no send adapter declared for this agent. Never sit
-                    # pending/dead silently; mark manual, notify, print pasteable text.
                     _mark_manual(
                         conn,
                         item,
@@ -162,7 +315,7 @@ def drain_outbox_for_project(
                 SET status = 'sending',
                     attempts = attempts + 1,
                     sending_started_at = ?
-                WHERE id = ? AND status = 'pending' AND next_retry_at <= ?
+                WHERE id = ? AND status IN ('pending', 'unconsumed') AND next_retry_at <= ?
                 """,
                 (ts, oid, ts),
             )
@@ -201,6 +354,7 @@ def drain_outbox_for_project(
                         stats,
                     )
                     continue
+                baseline = capture_dispatch_baseline(item["target_session_id"])
                 result = send_with_adapter(
                     adapter,
                     codex_bin=codex_bin,
@@ -212,7 +366,6 @@ def drain_outbox_for_project(
             elif adapter.kind == "dsh-host":
                 host_res = dsh_host.send_prompt(item["target_session_id"], msg)
                 if not host_res.ok:
-                    # Host delivery is best-effort: downgrade to manual paste text.
                     _mark_manual(
                         conn,
                         item,
@@ -225,6 +378,7 @@ def drain_outbox_for_project(
                     )
                     continue
                 result = SendResult(ok=True, exit_code=0, stdout="", stderr="")
+                baseline = None
             else:
                 _mark_failure(
                     conn,
@@ -235,67 +389,127 @@ def drain_outbox_for_project(
                     stats,
                 )
                 continue
+
             if result.ok:
                 resume_warning = result.resume_warning
-                resume_level: str | None = None
-                wake_consumer: str | None = None
-                if resume_warning:
-                    wake_consumer = codex_wake_consumer()
-                    resume_level = "info" if wake_consumer else "warn"
-                warn_text = resume_warning if resume_level == "warn" else None
-                info_text = resume_warning if resume_level == "info" else None
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    cur = conn.execute(
-                        """
-                        UPDATE outbox
-                        SET status = 'sent', sent_at = ?, sending_started_at = NULL, last_error = ?
-                        WHERE id = ? AND status = 'sending'
-                        """,
-                        (ts, resume_warning, oid),
+                if adapter.kind == "codex-queue":
+                    meta = finalize_dispatch_meta(
+                        baseline or {},
+                        thread_id=item["target_session_id"],
+                        wake_id=item["wake_id"],
                     )
-                    if cur.rowcount == 1:
-                        conn.execute(
+                    due_at = ts + CONSUME_DUE_S
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        cur = conn.execute(
                             """
-                            UPDATE runs
-                            SET last_wake_warning = ?, last_wake_info = ?, updated_at = ?
-                            WHERE run_id = ?
+                            UPDATE outbox
+                            SET status = 'dispatched',
+                                wake_dispatched_at = ?,
+                                consume_due_at = ?,
+                                consumed_at = NULL,
+                                dispatch_meta_json = ?,
+                                unconsumed_notified_at = NULL,
+                                sending_started_at = NULL,
+                                sent_at = NULL,
+                                next_retry_at = ?,
+                                last_error = ?
+                            WHERE id = ? AND status = 'sending'
                             """,
-                            (warn_text, info_text, ts, item["run_id"]),
+                            (
+                                ts,
+                                due_at,
+                                json.dumps(meta, ensure_ascii=False, sort_keys=True),
+                                due_at,
+                                resume_warning,
+                                oid,
+                            ),
                         )
-                        log_event(
-                            conn,
-                            kind="outbox_sent",
-                            run_id=item["run_id"],
-                            attempt_id=item["attempt_id"],
-                            actor="wake",
-                            data={
-                                "wake_id": item["wake_id"],
-                                "event_type": item["event_type"],
-                                "attempts": int(item["attempts"]),
-                                "resume_warning": resume_warning,
-                                "resume_level": resume_level,
-                                "wake_consumer": wake_consumer,
-                                "target_agent": item["target_agent"],
-                                "target_session_id": item["target_session_id"],
-                            },
-                            ts=ts,
+                        if cur.rowcount == 1:
+                            conn.execute(
+                                "UPDATE runs SET last_wake_warning = ?, last_wake_info = NULL, updated_at = ? WHERE run_id = ?",
+                                (resume_warning, ts, item["run_id"]),
+                            )
+                            log_event(
+                                conn,
+                                kind="wake_dispatched",
+                                run_id=item["run_id"],
+                                attempt_id=item["attempt_id"],
+                                actor="wake",
+                                data={
+                                    "wake_id": item["wake_id"],
+                                    "event_type": item["event_type"],
+                                    "attempts": int(item["attempts"]),
+                                    "thread_id": item["target_session_id"],
+                                    "wake_dispatched_at": ts,
+                                    "consume_due_at": due_at,
+                                    "resume_warning": resume_warning,
+                                    "queued_row_present_at_dispatch": meta.get("queued_row_present_at_dispatch"),
+                                },
+                                ts=ts,
+                            )
+                        conn.execute("COMMIT")
+                    except Exception:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK")
+                        raise
+                    if cur.rowcount == 1:
+                        stats["dispatched"] += 1
+                else:
+                    # Non-queue adapters (host prompt accepted): record clocks as consumed immediately.
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        cur = conn.execute(
+                            """
+                            UPDATE outbox
+                            SET status = 'consumed',
+                                wake_dispatched_at = ?, consume_due_at = ?, consumed_at = ?,
+                                sent_at = ?, sending_started_at = NULL, last_error = NULL
+                            WHERE id = ? AND status = 'sending'
+                            """,
+                            (ts, ts, ts, ts, oid),
                         )
-                    conn.execute("COMMIT")
-                except Exception:
-                    if conn.in_transaction:
-                        conn.execute("ROLLBACK")
-                    raise
-                if cur.rowcount == 1:
-                    stats["sent"] += 1
-                    if resume_level == "warn":
-                        stats["warned"] += 1
-                        notify(
-                            f"agentbus [{project_id}] wake warning",
-                            f"{item['run_id']}: queued to codex but resume warned ({str(resume_warning)[:120]})",
-                        )
-                    elif resume_level == "info":
-                        stats["info"] += 1
+                        if cur.rowcount == 1:
+                            log_event(
+                                conn,
+                                kind="wake_dispatched",
+                                run_id=item["run_id"],
+                                attempt_id=item["attempt_id"],
+                                actor="wake",
+                                data={
+                                    "wake_id": item["wake_id"],
+                                    "event_type": item["event_type"],
+                                    "attempts": int(item["attempts"]),
+                                    "thread_id": item["target_session_id"],
+                                    "wake_dispatched_at": ts,
+                                    "consume_due_at": ts,
+                                },
+                                ts=ts,
+                            )
+                            log_event(
+                                conn,
+                                kind="wake_consumed",
+                                run_id=item["run_id"],
+                                attempt_id=item["attempt_id"],
+                                actor="wake",
+                                data={
+                                    "wake_id": item["wake_id"],
+                                    "thread_id": item["target_session_id"],
+                                    "evidence": "host_accepted",
+                                    "wake_dispatched_at": ts,
+                                    "consume_due_at": ts,
+                                    "consumed_at": ts,
+                                },
+                                ts=ts,
+                            )
+                        conn.execute("COMMIT")
+                    except Exception:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK")
+                        raise
+                    if cur.rowcount == 1:
+                        stats["dispatched"] += 1
+                        stats["consumed"] += 1
             else:
                 _mark_failure(conn, item, result.error or "codex queue failed", ts, project_id, stats)
         return stats
@@ -319,7 +533,7 @@ def _mark_manual(
     try:
         cur = conn.execute(
             "UPDATE outbox SET status = 'manual', sending_started_at = NULL, last_error = ? "
-            "WHERE id = ? AND status = 'pending'",
+            "WHERE id = ? AND status IN ('pending', 'unconsumed')",
             (reason[:500], item["id"]),
         )
         if cur.rowcount == 1:

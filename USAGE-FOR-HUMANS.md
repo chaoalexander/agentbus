@@ -11,7 +11,7 @@ agentbus init [alias] [--install-reaper] [--queue-timeout 1h] [--lease 30m] \
   [--codex-bin <path>] [--dsh-bin <path>]
 ```
 
-- Registers the repo by canonical `git-common-dir` into `~/.agentbus/registry.sqlite` and creates `~/.agentbus/projects/<alias>/bus.sqlite` (`0700`/`0600`).
+- Registers the repo by canonical `git-common-dir` into `~/.agentbus/registry.sqlite`, creates `~/.agentbus/projects/<alias>/bus.sqlite` (`0700`/`0600`), and writes the repo marker `<git-common-dir>/agentbus.json` (`0600`). Normal commands resolve the project from **cwd + marker** and never read the global registry; the registry is used by the global reaper/doctor and explicit cross-project `--project` lookups.
 - `--install-reaper` installs/reloads the single global LaunchAgent `~/Library/LaunchAgents/com.agentbus.reap.plist` (`StartInterval=30`) that runs timeouts, async verify, outbox retries, and stalled-planner alerts for every registered project. On Linux, schedule `agentbus _reap` with cron/systemd instead.
 - Binary paths are discovered at runtime (`AGENTBUS_CODEX_BIN`/`AGENTBUS_DSH_BIN` > `init --codex-bin/--dsh-bin` > `agents.toml` > `PATH` > system app-bundle fallbacks).
 
@@ -20,15 +20,16 @@ agentbus init [alias] [--install-reaper] [--queue-timeout 1h] [--lease 30m] \
 Copy [agents.example.toml](agents.example.toml) to `~/.agentbus/agents.toml` to customize. Each agent declares its own `mode` (`pull` default; `spawn` and `host` opt-in) and optional capabilities:
 
 - **`[agents.<id>.spawn]`** — headless worker launcher (DSH `kind = "dsh-headless"`). Missing => spawn requests degrade to pull mode. Headless spawns always include `--add-dir <project_root>`, `--add-dir ~/.agentbus/projects/<id>/` (so the worker can run `agentbus done` and write logs unattended), and `--add-dir <git_common_dir>` when outside the root.
-- **`[agents.<id>.send]`** — message delivery into an existing session: `kind = "codex-queue"` for codex planner wakes, `kind = "dsh-host"` for the optional desktop Host adapter (also used by `dispatch --mode host`). Missing => wakes degrade to notification + pasteable text (`MANUAL_WAKE`).
-- **`dsh-host` is optional and best-effort**: it discovers the desktop Host's random loopback port at runtime, derives the auth cookie at call time from `~/.dsh/.credentials.yaml` (never printed), and uses only `session/list` / `session/prompt` (never `session/search`). Any failure — app not running, missing credentials, auth/API error, unmatched session — degrades to notification + printed pasteable text. It is never the default or the only path.
+- **`[agents.<id>.send]`** — message delivery into an existing session: `kind = "codex-queue"` for codex planner wakes, `kind = "dsh-host"` for the optional desktop Host adapter (also used by `dispatch --mode host`). Missing => wakes degrade to notification + pasteable text (`MANUAL_WAKE`). Codex wakes are measured: `codex queue` exit 0 only moves the row to `dispatched`; without local consumption evidence by +90s (`queued_items` row gone or rollout mtime/size advanced) the run shows `WAKE_UNCONSUMED`, notifies, and keeps retrying.
+- **`dsh-host` is optional and best-effort**: it discovers the desktop Host's random loopback port at runtime, derives the auth cookie at call time from `~/.dsh/.credentials.yaml` (never printed), and uses only `session/create`, `session/rename`, `session/list`, `session/prompt`, and (on accept of a dedicated session) `workspace/archiveSession` — never `session/search`. Any failure — app not running, missing credentials, auth/API error, unmatched session — degrades to notification + printed pasteable text. It is never the default or the only path.
 
 When no file (and no `$AGENTBUS_AGENTS_TOML`) exists, the built-in table matching `agents.example.toml` is used. A present file replaces the built-in table completely (omitted agents/capabilities are absent, which triggers the degradation above).
 
 ### Opt-in host mode (`dispatch --to dsh --mode host`)
 
-- Without `--session`, agentbus matches the project cwd against `session/list`, prints the matched session's `title` + `updatedAt`, and **fails closed** on zero matches (`host_session_not_found`) or multiple matches (`host_session_ambiguous`) with candidate lists. A single match older than 24h is also treated as `host_session_ambiguous` (`reason=stale_over_24h`) — never auto-target a stale conversation; pass `--session <SESSION_ID>` explicitly. An explicit `--session` always bypasses auto-match.
-- The attempt is created `running` and its token is embedded directly in the injected prompt, so the desktop worker never calls `claim` — it just runs and calls `done --token`.
+- **Default (no `--session`, no `--match-cwd`)**: agentbus creates a dedicated desktop session (`session/create` with `cwd = project root`) and renames it to the `run_id` (`session/rename`). If session creation fails, dispatch degrades to pull (queued/claimable, `degraded` explains why). After a terminal outcome is accepted, the dedicated session is archived best-effort via `workspace/archiveSession`; `accept` never fails because of archive errors.
+- **Opt-in `--match-cwd`**: matches the project cwd against `session/list`, prints the matched session's `title` + `updatedAt`, and **fails closed** on zero matches (`host_session_not_found`) or multiple matches (`host_session_ambiguous`) with candidate lists. A single match older than 24h is also treated as `host_session_ambiguous` (`reason=stale_over_24h`) — never auto-target a stale conversation; pass `--session <SESSION_ID>` explicitly. Explicit `--session` always bypasses auto-match and is never archived.
+- The attempt is created `running` and its token is embedded directly in the injected prompt, so the desktop worker never calls `claim` — it just runs and calls `done --token`. If the DB is unreachable inside the worker sandbox, `done` writes `.git/agentbus/receipts/<token>.json` and the reaper settles it (`receipt_settled`); no approval click for `~/.agentbus` is needed.
 - `pull` remains the default; host is an accelerator for a live desktop session.
 
 ### One-way session ownership gate (spawn)
@@ -59,7 +60,7 @@ Checks Python/runtime, agentbus home, `agents.toml` (source, per-agent spawn/sen
 agentbus why <run-id> [--json] [--project <id>]
 ```
 
-Prints run/attempt state, derived flags, acceptance (`unaccepted` / `accepted` / `rejected` with reason), every recorded event in order (dispatch, queue, claim, verify, host injection, outbox delivery, timeouts, cancel, reopen, stall alerts, accept/reject), outbox delivery attempts, a plain-language `DIAGNOSIS`, and copyable `NEXT` commands. If a wake requires manual delivery (`MANUAL_WAKE`), the full pasteable text is printed under `WAKE TEXT (paste manually)`.
+Prints run/attempt state, derived flags, acceptance (`unaccepted` / `accepted` / `rejected` with reason/note), wake clocks (`wake_clocks:` — `wake_dispatched_at`, `consume_due_at`, `consumed_at`), every recorded event in order (dispatch, queue, claim, verify, host session renamed/archived, outbox dispatch, wake consumed/unconsumed, receipt settlement, timeouts, cancel, reopen, stall alerts, accept/reject), outbox delivery attempts, a plain-language `DIAGNOSIS`, and copyable `NEXT` commands. If a wake was not consumed within 90s (`WAKE_UNCONSUMED`), the diagnosis names the exact codex thread to open; if a wake requires manual delivery (`MANUAL_WAKE`), the full pasteable text is printed under `WAKE TEXT (paste manually)`. `why` first runs a zero-quota local wake reconciliation.
 
 ## First-run smoke test
 

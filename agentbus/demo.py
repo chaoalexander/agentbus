@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 _FAKE_CODEX = r'''#!/usr/bin/env python3
-import json, pathlib, sys
+import json, os, pathlib, sys, time
 INBOX = pathlib.Path(__INBOX__)
 args = sys.argv[1:]
 if args[:2] == ["queue", "--help"]:
@@ -22,6 +22,12 @@ if args and args[0] == "queue":
     message = args[args.index("--message") + 1]
     with INBOX.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps({"thread": thread, "message": message}) + "\n")
+    # Simulate the planner thread consuming the wake: its rollout file advances.
+    codex_home = pathlib.Path(os.environ.get("CODEX_HOME", str(pathlib.Path.home() / ".codex")))
+    rollout = codex_home / "sessions" / "demo" / f"rollout-{thread}.jsonl"
+    rollout.parent.mkdir(parents=True, exist_ok=True)
+    with rollout.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"thread": thread, "consumed_at": time.time()}) + "\n")
     print(f"Queued demo message for thread {thread}.")
     raise SystemExit(0)
 print("fake codex: unsupported args", args, file=sys.stderr)
@@ -99,6 +105,7 @@ def _demo_env(home: Path) -> dict[str, str]:
     ):
         env.pop(key, None)
     env["AGENTBUS_HOME"] = str(home)
+    env["CODEX_HOME"] = str(home / "codex_home")
     env["AGENTBUS_NO_NOTIFY"] = "1"
     env["AGENTBUS_DISABLE_KICKSTART"] = "1"
     env["PYTHONPATH"] = _package_parent()

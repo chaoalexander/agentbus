@@ -142,7 +142,10 @@ def build_dsh_prompt(
         f'  agentbus done --project {project_id} --token {attempt_token} --status failed --summary "<why it failed>"\n'
         f'  agentbus done --project {project_id} --token {attempt_token} --status blocked --summary "<what decision/input is needed>"\n'
         "Do not mark succeeded if tests or required steps failed. "
-        "Exiting without calling `agentbus done` will be reported as ORPHANED (not succeeded).\n"
+        "`agentbus done` writes the bus DB when reachable; in a sandboxed workspace where the DB/registry is "
+        "unreachable it writes .git/agentbus/receipts/<token>.json and the reaper settles it — do NOT retry or "
+        "request sandbox escalation for that. Exiting without calling `agentbus done` will be reported as "
+        "ORPHANED (not succeeded).\n"
     )
 
 

@@ -176,6 +176,7 @@ def _check_project(add, proj: ProjectRecord, now: int) -> None:
             "runs": len(runs),
             "queue_expired": 0,
             "stalled": 0,
+            "wake_unconsumed": 0,
             "outbox_pending": 0,
             "outbox_dead": 0,
             "outbox_manual": 0,
@@ -186,6 +187,8 @@ def _check_project(add, proj: ProjectRecord, now: int) -> None:
                 counts["queue_expired"] += 1
             if derived["stalled"]:
                 counts["stalled"] += 1
+            if derived.get("wake_unconsumed"):
+                counts["wake_unconsumed"] += 1
             if derived["dead_outbox"]:
                 counts["outbox_dead"] += 1
             if derived.get("manual_outbox", 0):
@@ -200,7 +203,7 @@ def _check_project(add, proj: ProjectRecord, now: int) -> None:
 
     issues = [
         name
-        for name in ("queue_expired", "stalled", "outbox_dead", "outbox_manual", "outbox_pending")
+        for name in ("queue_expired", "stalled", "wake_unconsumed", "outbox_dead", "outbox_manual", "outbox_pending")
         if counts[name]
     ]
     if issues:

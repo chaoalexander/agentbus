@@ -145,6 +145,8 @@ class AgentBusTests(unittest.TestCase):
         self.dsh_mode_file.write_text("missing_cred", encoding="utf-8")
         self.dsh_home = self.root / "dsh_home"
         self.dsh_home.mkdir()
+        self.codex_home = self.root / "codex_home"
+        self.codex_home.mkdir()
 
         self.agentbus_bin = _make_exec(
             self.bin_dir / "agentbus",
@@ -169,19 +171,31 @@ if args and args[0] == "queue":
     rec = {{"args": args, "thread": thread, "message": msg, "mode": mode}}
     with open({str(self.wake_log)!r}, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec) + "\\n")
-    if mode == "kill_after_log":
-        import os, signal, time
-        os.kill(os.getppid(), signal.SIGKILL)
-        time.sleep(0.2)
-        raise SystemExit(9)
     if mode == "fail":
         print("simulated queue error", file=sys.stderr)
         raise SystemExit(1)
     if mode == "resume_warn":
         print(f"Queued message q1 for thread {{thread}}.")
         print(f"Warning: message was queued, but could not resume thread {{thread}}: simulated", file=sys.stderr)
-        raise SystemExit(0)
-    print(f"Queued message q1 for thread {{thread}}.")
+    else:
+        print(f"Queued message q1 for thread {{thread}}.")
+    if mode != "no_queue_row":
+        import os, sqlite3, time
+        home = os.environ.get("CODEX_HOME")
+        if home:
+            qdb = pathlib.Path(home) / "queue_1.sqlite"
+            qdb.parent.mkdir(parents=True, exist_ok=True)
+            con = sqlite3.connect(str(qdb))
+            con.execute("CREATE TABLE IF NOT EXISTS queued_items (id TEXT PRIMARY KEY, thread_id TEXT, payload_json TEXT, queue_order INTEGER, created_at_ms INTEGER, updated_at_ms INTEGER)")
+            now_ms = int(time.time() * 1000)
+            con.execute("INSERT OR REPLACE INTO queued_items VALUES (?, ?, ?, ?, ?, ?)", (f"qi-{{time.time_ns()}}", thread, json.dumps({{"UserInput": {{"content": [{{"type": "text", "text": msg}}]}}}}), 0, now_ms, now_ms))
+            con.commit()
+            con.close()
+    if mode == "kill_after_log":
+        import os, signal, time
+        os.kill(os.getppid(), signal.SIGKILL)
+        time.sleep(0.2)
+        raise SystemExit(9)
     raise SystemExit(0)
 raise SystemExit(2)
 """
@@ -258,10 +272,11 @@ raise SystemExit(1)
         os.environ["AGENTBUS_HOME"] = str(self.home)
         os.environ["AGENTBUS_NO_NOTIFY"] = "1"
         os.environ["AGENTBUS_DISABLE_KICKSTART"] = "1"
-        os.environ["AGENTBUS_CODEX_WAKE_CONSUMER"] = "none"
+        os.environ.pop("AGENTBUS_CODEX_WAKE_CONSUMER", None)
         os.environ["AGENTBUS_CODEX_BIN"] = str(self.fake_codex)
         os.environ["AGENTBUS_DSH_BIN"] = str(self.fake_dsh)
         os.environ["DSH_HOME"] = str(self.dsh_home)
+        os.environ["CODEX_HOME"] = str(self.codex_home)
         os.environ["AGENTBUS_STATE"] = str(self.home)
         os.environ["PATH"] = f"{self.bin_dir}:{os.environ.get('PATH', '')}"
         os.environ["PYTHONPATH"] = str(REPO_ROOT)
@@ -347,6 +362,16 @@ raise SystemExit(1)
             return []
         return [json.loads(line) for line in self.wake_log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
+    def consume_queued_wakes(self) -> None:
+        q = self.codex_home / "queue_1.sqlite"
+        if q.exists():
+            con = sqlite3.connect(str(q))
+            try:
+                con.execute("DELETE FROM queued_items")
+                con.commit()
+            finally:
+                con.close()
+
     def wait_for(self, pred, timeout: float = 8.0, interval: float = 0.1) -> None:
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -397,6 +422,159 @@ raise SystemExit(1)
         self.assertNotEqual(cross_tok.returncode, 0)
         cross_run = self.run_cli("claim", "--run", "alpha-0001", "--agent", "dsh", cwd=repo_b)
         self.assertNotEqual(cross_run.returncode, 0)
+
+    def test_receipt_fallback_marker_resolution_and_reaper_settlement(self) -> None:
+        from agentbus.receipts import receipt_dir, write_done_receipt
+
+        repo = _init_git_repo(self.root / "rcpt")
+        init_res = self.run_cli("init", cwd=repo)
+        self.assertEqual(init_res.returncode, 0, init_res.stderr)
+        marker_path = repo / ".git" / "agentbus.json"
+        self.assertTrue(marker_path.is_file())
+        self.assertEqual(marker_path.stat().st_mode & 0o777, 0o600)
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        self.assertEqual((marker["version"], marker["project_id"]), (1, "rcpt"))
+        self.assertEqual(Path(marker["root_path"]), repo.resolve())
+        proj = get_project("rcpt")
+        assert proj is not None
+
+        prompt = self.root / "rcpt.md"
+        prompt.write_text("Receipt fallback task\n", encoding="utf-8")
+        # 1) cwd + marker resolves without touching the global registry.
+        registry = self.home / "registry.sqlite"
+        moved: list[tuple[Path, Path]] = []
+        for suffix in ("", "-wal", "-shm"):
+            src = Path(str(registry) + suffix)
+            if src.exists():
+                dst = Path(str(registry) + suffix + ".away")
+                src.rename(dst)
+                moved.append((src, dst))
+        try:
+            ls_marker = self.run_cli("ls", "--json", cwd=repo)
+            self.assertEqual(ls_marker.returncode, 0, ls_marker.stderr)
+            self.assertFalse(registry.exists(), "marker-based project resolution must not read/recreate the registry")
+            other = _init_git_repo(self.root / "uninit")
+            missing_marker = self.run_cli("ls", cwd=other)
+            self.assertNotEqual(missing_marker.returncode, 0)
+            self.assertIn("agentbus.json", missing_marker.stderr)
+        finally:
+            for src, dst in moved:
+                dst.rename(src)
+
+        # 2) DB unreachable (sandbox-like): done degrades to a local receipt file.
+        d = json.loads(
+            self.run_cli(
+                "dispatch", "--to", "pull", "--from", "codex:tr", "--prompt-file", str(prompt), cwd=repo
+            ).stdout
+        )
+        c = json.loads(self.run_cli("claim", "--run", d["run_id"], "--agent", "w", "--json", cwd=repo).stdout)
+        blocked = self.root / "blocked-home"
+        blocked.write_text("not a directory", encoding="utf-8")
+        fallback = self.run_cli(
+            "done", "--token", c["attempt_token"], "--run", d["run_id"], "--status", "succeeded",
+            "--summary", "sandboxed done", cwd=repo, env_extra={"AGENTBUS_HOME": str(blocked / "home")},
+        )
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        fj = json.loads(fallback.stdout)
+        self.assertTrue(fj["ok"])
+        self.assertTrue(fj["receipt_fallback"])
+        self.assertEqual((fj["project_id"], fj["run_id"], fj["status"]), ("rcpt", d["run_id"], "receipt_written"))
+        receipt_path = Path(fj["receipt_path"])
+        self.assertEqual(receipt_path.parent, (repo / ".git" / "agentbus" / "receipts").resolve())
+        self.assertEqual(receipt_path.name, f"{c['attempt_token']}.json")
+        self.assertEqual(receipt_path.stat().st_mode & 0o777, 0o600)
+        rdata = json.loads(receipt_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            (rdata["project_id"], rdata["token"], rdata["run_id"], rdata["status"]),
+            ("rcpt", c["attempt_token"], d["run_id"], "succeeded"),
+        )
+        # Done again in fallback mode must not clobber the receipt.
+        fallback2 = self.run_cli(
+            "done", "--token", c["attempt_token"], "--run", d["run_id"], "--status", "failed",
+            "--summary", "overwrite attempt", cwd=repo, env_extra={"AGENTBUS_HOME": str(blocked / "home")},
+        )
+        self.assertEqual(fallback2.returncode, 0, fallback2.stderr)
+        self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8"))["status"], "succeeded")
+        # Until the reaper runs, the bus attempt is still running.
+        why_pre = self._why(d["run_id"], repo)
+        self.assertEqual(why_pre["active_attempt"]["status"], "running")
+
+        # 3) Reaper settles the receipt into the bus DB exactly like direct done.
+        rs = reap_project(proj)
+        self.assertEqual(rs["receipts_settled"], 1)
+        self.assertFalse(receipt_path.exists())
+        self.wait_for(lambda: len(self.read_wakes()) == 1)
+        why1 = self._why(d["run_id"], repo)
+        self.assertEqual(why1["run"]["state"], "succeeded")
+        self.assertEqual(why1["active_attempt"]["status"], "succeeded")
+        self.assertEqual(why1["active_attempt"]["summary"], "sandboxed done")
+        kinds1 = [e["kind"] for e in why1["timeline"]]
+        self.assertIn("receipt_settled", kinds1)
+        self.assertEqual(kinds1.count("attempt_finished"), 1)
+        settled_ev = [e for e in why1["timeline"] if e["kind"] == "receipt_settled"][-1]
+        self.assertEqual(settled_ev["data"]["receipt_path"], str(receipt_path))
+        self.assertIn("wake_dispatched", kinds1)
+
+        # 4) Replaying an already-settled receipt is idempotent (duplicate, no second wake).
+        write_done_receipt(
+            repo / ".git",
+            project_id="rcpt",
+            token=c["attempt_token"],
+            run_id=d["run_id"],
+            status="succeeded",
+            summary="sandboxed done",
+            commit=None,
+            evidence=None,
+        )
+        rs_dup = reap_project(proj)
+        self.assertEqual(rs_dup["receipts_settled"], 0)
+        self.assertFalse(receipt_path.exists())
+        why_dup = self._why(d["run_id"], repo)
+        self.assertEqual([e["kind"] for e in why_dup["timeline"]].count("attempt_finished"), 1)
+
+        # 5) Malformed / mismatched receipts are quarantined, never applied.
+        rdir = receipt_dir(repo / ".git")
+        bad_json = rdir / "garbage.json"
+        bad_json.write_text("{not json", encoding="utf-8")
+        bad_proj = rdir / "otherproj.json"
+        bad_proj.write_text(
+            json.dumps({"version": 1, "project_id": "elsewhere", "token": c["attempt_token"], "status": "failed"}),
+            encoding="utf-8",
+        )
+        bad_status = rdir / "badstatus.json"
+        bad_status.write_text(
+            json.dumps({"version": 1, "project_id": "rcpt", "token": c["attempt_token"], "status": "exploded"}),
+            encoding="utf-8",
+        )
+        rs_bad = reap_project(proj)
+        self.assertEqual(rs_bad["receipts_settled"], 0)
+        self.assertTrue((rdir / "garbage.json.invalid").exists())
+        self.assertTrue((rdir / "otherproj.json.rejected").exists())
+        self.assertTrue((rdir / "badstatus.json.rejected").exists())
+        self.assertEqual(self._why(d["run_id"], repo)["active_attempt"]["status"], "succeeded")
+
+        # 6) Receipt + run with async verify: reaper settles to verifying, then verify wakes the planner.
+        d2 = json.loads(
+            self.run_cli(
+                "dispatch", "--to", "pull", "--from", "codex:tr", "--verify", "exit 7", "--prompt-file", str(prompt), cwd=repo
+            ).stdout
+        )
+        c2 = json.loads(self.run_cli("claim", "--run", d2["run_id"], "--agent", "w", "--json", cwd=repo).stdout)
+        fb2 = self.run_cli(
+            "done", "--token", c2["attempt_token"], "--run", d2["run_id"], "--status", "succeeded",
+            "--summary", "needs verify", cwd=repo, env_extra={"AGENTBUS_HOME": str(blocked / "home")},
+        )
+        self.assertEqual(fb2.returncode, 0, fb2.stderr)
+        rs2 = reap_project(proj)
+        self.assertEqual(rs2["receipts_settled"], 1)
+        why_v1 = self._why(d2["run_id"], repo)
+        self.assertIn(why_v1["active_attempt"]["status"], ("verifying", "gate_failed"))
+        kinds_v1 = [e["kind"] for e in why_v1["timeline"]]
+        self.assertIn("receipt_settled", kinds_v1)
+        self.assertIn("verification_requested", kinds_v1)
+        reap_project(proj)
+        self.wait_for(lambda: len(self.read_wakes()) == 2, timeout=10.0)
+        self.assertIn("status=GATE_FAILED", self.read_wakes()[1]["message"])
 
     def test_concurrent_registry_init(self) -> None:
         repos = [_init_git_repo(self.root / f"proj-{i}") for i in range(6)]
@@ -573,13 +751,27 @@ raise SystemExit(1)
         prompt = self.root / "p.md"
         prompt.write_text("Outbox test\n", encoding="utf-8")
 
-        # 1. Resume warning detected even when codex exits 0.
+        # 1. Resume warning is a raw diagnostic only; exit 0 stays WAITING_CONSUME until measured.
         self.codex_mode_file.write_text("resume_warn", encoding="utf-8")
         self.run_cli("dispatch", "--to", "pull", "--from", "codex:to", "--prompt-file", str(prompt), cwd=repo)
         c1 = json.loads(self.run_cli("claim", "--json", cwd=repo).stdout)
-        self.run_cli("done", "--token", c1["attempt_token"], "--status", "succeeded", cwd=repo)
+        done1 = self.run_cli("done", "--token", c1["attempt_token"], "--status", "succeeded", cwd=repo)
+        self.assertEqual(done1.returncode, 0, done1.stderr)
+        self.wait_for(lambda: len(self.read_wakes()) == 1)
         ls1 = json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)
-        self.assertIn("RESUME_WARN", ls1["runs"][0]["flags"])
+        self.assertEqual(ls1["runs"][0]["flags"], ["WAITING_CONSUME"])
+        why1 = self._why(c1["run_id"], repo)
+        self.assertEqual(why1["outbox"][0]["status"], "dispatched")
+        self.assertIn("could not resume thread", why1["outbox"][0]["last_error"] or "")
+        dispatch_ev = [e for e in why1["timeline"] if e["kind"] == "wake_dispatched"][-1]
+        self.assertIn("could not resume thread", dispatch_ev["data"]["resume_warning"] or "")
+        self.assertFalse(any(f.startswith("RESUME_") for f in why1["derived"]["flags"]))
+        self.consume_queued_wakes()
+        why1c = self._why(c1["run_id"], repo)
+        self.assertEqual(why1c["derived"]["flags"], ["WAITING_PLANNER"])
+        self.assertEqual(why1c["outbox"][0]["status"], "consumed")
+        consumed_ev = [e for e in why1c["timeline"] if e["kind"] == "wake_consumed"][-1]
+        self.assertEqual(consumed_ev["data"]["evidence"], "queue_row_gone")
 
         # 2. Repeated send failure reaches dead outbox.
         self.codex_mode_file.write_text("fail", encoding="utf-8")
@@ -729,6 +921,11 @@ raise SystemExit(1)
             "stalled_alert",
         ):
             self.assertIn(kind, kinds1)
+        ob_legacy = conn.execute("SELECT * FROM outbox WHERE wake_id='wake-legacy1'").fetchone()
+        self.assertEqual(ob_legacy["status"], "consumed")
+        self.assertEqual(ob_legacy["wake_dispatched_at"], t0 + 9)
+        self.assertEqual(ob_legacy["consume_due_at"], t0 + 9 + 90)
+        self.assertEqual(ob_legacy["consumed_at"], t0 + 9)
         events_before = conn.execute("SELECT COUNT(*) AS c FROM events").fetchone()["c"]
         conn.close()
 
@@ -982,6 +1179,8 @@ raise SystemExit(1)
             0,
         )
         self.wait_for(lambda: len(self.read_wakes()) == 1)
+        self.assertEqual(self._why(r1["run_id"], repo)["derived"]["flags"], ["WAITING_CONSUME"])
+        self.consume_queued_wakes()
         why_wait = self._why(r1["run_id"], repo)
         self.assertEqual(why_wait["derived"]["flags"], ["WAITING_PLANNER"])
         self.assertEqual(why_wait["derived"]["acceptance"], "unaccepted")
@@ -990,8 +1189,8 @@ raise SystemExit(1)
 
         conn = connect_bus("ack")
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute("UPDATE outbox SET sent_at = sent_at - 700 WHERE run_id = ?", (r1["run_id"],))
-        conn.execute("UPDATE events SET ts = ts - 700 WHERE run_id = ? AND kind = 'outbox_sent'", (r1["run_id"],))
+        conn.execute("UPDATE outbox SET sent_at = sent_at - 700, consumed_at = consumed_at - 700 WHERE run_id = ?", (r1["run_id"],))
+        conn.execute("UPDATE events SET ts = ts - 700 WHERE run_id = ? AND kind = 'wake_consumed'", (r1["run_id"],))
         conn.execute("COMMIT")
         conn.close()
         self.assertEqual(self._why(r1["run_id"], repo)["derived"]["flags"], ["STALLED"])
@@ -1036,6 +1235,8 @@ raise SystemExit(1)
             0,
         )
         self.wait_for(lambda: len(self.read_wakes()) == 2)
+        self.assertEqual(self._why(r2["run_id"], repo)["derived"]["flags"], ["WAITING_CONSUME"])
+        self.consume_queued_wakes()
         self.assertEqual(self._why(r2["run_id"], repo)["derived"]["flags"], ["WAITING_PLANNER"])
         no_reason = self.run_cli("reject", "--run", r2["run_id"], cwd=repo)
         self.assertNotEqual(no_reason.returncode, 0)
@@ -1084,60 +1285,158 @@ raise SystemExit(1)
         self.assertEqual(missing.returncode, 1)
         self.assertEqual(json.loads(missing.stderr)["error_code"], "run_not_found")
 
-    def test_resume_warning_graded_info_when_codex_consumer_running(self) -> None:
-        repo = _init_git_repo(self.root / "resume")
+    def test_wake_consumption_clocks_unconsumed_and_evidence(self) -> None:
+        repo = _init_git_repo(self.root / "wakeclock")
         self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
-        prompt = self.root / "r.md"
-        prompt.write_text("Resume grading\n", encoding="utf-8")
-        self.codex_mode_file.write_text("resume_warn", encoding="utf-8")
+        proj = get_project("wakeclock")
+        assert proj is not None
+        prompt = self.root / "wc.md"
+        prompt.write_text("Wake clock test\n", encoding="utf-8")
+        self.codex_mode_file.write_text("ok", encoding="utf-8")
 
-        def run_flow(caller: str, consumer: str) -> tuple[dict, dict, dict]:
-            d = json.loads(
-                self.run_cli("dispatch", "--to", "pull", "--from", caller, "--prompt-file", str(prompt), cwd=repo).stdout
-            )
-            c = json.loads(self.run_cli("claim", "--run", d["run_id"], "--agent", "w", "--json", cwd=repo).stdout)
-            done = self.run_cli(
-                "done", "--token", c["attempt_token"], "--status", "succeeded", "--summary", "resume case", cwd=repo,
-                env_extra={"AGENTBUS_CODEX_WAKE_CONSUMER": consumer},
-            )
-            self.assertEqual(done.returncode, 0, done.stderr)
-            return d, json.loads(done.stdout), self._why(d["run_id"], repo)
+        d = json.loads(
+            self.run_cli("dispatch", "--to", "pull", "--from", "codex:tclk", "--prompt-file", str(prompt), cwd=repo).stdout
+        )
+        c = json.loads(self.run_cli("claim", "--run", d["run_id"], "--agent", "w", "--json", cwd=repo).stdout)
+        done = self.run_cli("done", "--token", c["attempt_token"], "--status", "succeeded", "--summary", "clock case", cwd=repo)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        flushed = json.loads(done.stdout)["outbox_flushed"]
+        self.assertEqual((flushed["dispatched"], flushed["consumed"], flushed["unconsumed"]), (1, 0, 0))
+        self.wait_for(lambda: len(self.read_wakes()) == 1)
 
-        # Desktop app-server running -> RESUME_INFO, no warning counter.
-        d1, done1, why1 = run_flow("codex:ti1", "desktop")
-        flushed1 = done1["outbox_flushed"]
-        self.assertEqual((flushed1["sent"], flushed1["warned"], flushed1["info"]), (1, 0, 1))
-        self.assertIn("RESUME_INFO", why1["derived"]["flags"])
-        self.assertNotIn("RESUME_WARN", why1["derived"]["flags"])
-        self.assertIsNone(why1["run"]["last_wake_warning"])
-        self.assertIn("could not resume thread", why1["run"]["last_wake_info"] or "")
-        sent_ev1 = [e for e in why1["timeline"] if e["kind"] == "outbox_sent"][-1]
-        self.assertEqual(sent_ev1["data"]["resume_level"], "info")
-        self.assertEqual(sent_ev1["data"]["wake_consumer"], "desktop")
-        self.assertTrue(any("informational only" in x for x in why1["diagnosis"]["reasons"]))
-        ls_rows = {r["run_id"]: r for r in json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)["runs"]}
-        self.assertIn("RESUME_INFO", ls_rows[d1["run_id"]]["flags"])
-        self.assertNotIn("RESUME_WARN", ls_rows[d1["run_id"]]["flags"])
+        why1 = self._why(d["run_id"], repo)
+        ob1 = why1["outbox"][0]
+        self.assertEqual(ob1["status"], "dispatched")
+        self.assertEqual(why1["derived"]["flags"], ["WAITING_CONSUME"])
+        self.assertTrue(why1["derived"]["waiting_consume"])
+        self.assertFalse(why1["derived"]["waiting_planner"])
+        self.assertFalse(why1["derived"]["wake_unconsumed"])
+        dispatched_at = ob1["wake_dispatched_at"]
+        self.assertIsInstance(dispatched_at, int)
+        self.assertEqual(ob1["consume_due_at"], dispatched_at + 90)
+        self.assertIsNone(ob1["consumed_at"])
+        self.assertIsNone(why1["derived"]["planner_due_at"])
+        kinds1 = [e["kind"] for e in why1["timeline"]]
+        self.assertIn("wake_dispatched", kinds1)
+        self.assertNotIn("wake_consumed", kinds1)
+        self.assertNotIn("outbox_sent", kinds1)
+        dispatch_ev = [e for e in why1["timeline"] if e["kind"] == "wake_dispatched"][-1]
+        self.assertEqual(dispatch_ev["data"]["thread_id"], "tclk")
+        qdb = self.codex_home / "queue_1.sqlite"
+        con = sqlite3.connect(str(qdb))
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM queued_items WHERE thread_id='tclk'").fetchone()[0], 1)
+        con.close()
 
-        # Daemon consumer also counts as informational.
-        d2, done2, why2 = run_flow("codex:ti2", "daemon")
-        self.assertEqual((done2["outbox_flushed"]["warned"], done2["outbox_flushed"]["info"]), (0, 1))
-        self.assertIn("RESUME_INFO", why2["derived"]["flags"])
-        sent_ev2 = [e for e in why2["timeline"] if e["kind"] == "outbox_sent"][-1]
-        self.assertEqual(sent_ev2["data"]["wake_consumer"], "daemon")
+        # Before consume_due_at: no unconsumed transition yet.
+        before = reap_project(proj, now=dispatched_at + 89)
+        self.assertEqual(before["wake_unconsumed"], 0)
+        self.assertEqual(self._why(d["run_id"], repo)["derived"]["flags"], ["WAITING_CONSUME"])
 
-        # No consumer running -> real RESUME_WARN.
-        d3, done3, why3 = run_flow("codex:ti3", "none")
-        flushed3 = done3["outbox_flushed"]
-        self.assertEqual((flushed3["sent"], flushed3["warned"], flushed3["info"]), (1, 1, 0))
-        self.assertIn("RESUME_WARN", why3["derived"]["flags"])
-        self.assertNotIn("RESUME_INFO", why3["derived"]["flags"])
-        self.assertIn("could not resume thread", why3["run"]["last_wake_warning"] or "")
-        self.assertIsNone(why3["run"]["last_wake_info"])
-        sent_ev3 = [e for e in why3["timeline"] if e["kind"] == "outbox_sent"][-1]
-        self.assertEqual(sent_ev3["data"]["resume_level"], "warn")
-        self.assertIsNone(sent_ev3["data"]["wake_consumer"])
-        self.assertTrue(any("resume warned" in x for x in why3["diagnosis"]["reasons"]))
+        # At consume_due_at with no evidence: WAKE_UNCONSUMED + notification + retryable outbox.
+        due_ts = dispatched_at + 90
+        rs = reap_project(proj, now=due_ts)
+        self.assertEqual(rs["wake_unconsumed"], 1)
+        why2 = self._why(d["run_id"], repo)
+        ob2 = why2["outbox"][0]
+        self.assertEqual(ob2["status"], "unconsumed")
+        self.assertEqual(why2["derived"]["flags"], ["WAKE_UNCONSUMED"])
+        self.assertTrue(why2["derived"]["wake_unconsumed"])
+        self.assertFalse(why2["derived"]["waiting_planner"])
+        self.assertIsNone(why2["derived"]["planner_due_at"])
+        self.assertIsNone(ob2["consumed_at"])
+        self.assertEqual(ob2["next_retry_at"], due_ts + 300)
+        kinds2 = [e["kind"] for e in why2["timeline"]]
+        self.assertEqual(kinds2.count("wake_unconsumed"), 1)
+        unev = [e for e in why2["timeline"] if e["kind"] == "wake_unconsumed"][-1]
+        self.assertEqual(unev["data"]["thread_id"], "tclk")
+        self.assertEqual(unev["data"]["evidence"], "queue_row_present")
+        self.assertTrue(any("WAKE_UNCONSUMED" in r and "tclk" in r for r in why2["diagnosis"]["reasons"]))
+        self.assertTrue(any("open codex thread tclk" in a for a in why2["diagnosis"]["next_actions"]))
+        why2_text = self.run_cli("why", d["run_id"], cwd=repo)
+        self.assertIn("WAKE_UNCONSUMED", why2_text.stdout)
+        self.assertIn("wake_clocks:", why2_text.stdout)
+        ls2 = {r["run_id"]: r for r in json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)["runs"]}
+        self.assertIn("WAKE_UNCONSUMED", ls2[d["run_id"]]["flags"])
+        self.assertTrue(ls2[d["run_id"]]["wake_unconsumed"])
+        # Repeated reaper before retry_at does not duplicate event/notification state.
+        rs_again = reap_project(proj, now=due_ts + 30)
+        self.assertEqual((rs_again["wake_unconsumed"], rs_again["wake_dispatched"]), (0, 0))
+        self.assertEqual([e["kind"] for e in self._why(d["run_id"], repo)["timeline"]].count("wake_unconsumed"), 1)
+
+        # Outbox stays re-deliverable: retry at next_retry_at dispatches again (attempts=2, new clock).
+        retry_at = due_ts + 300
+        rs_retry = reap_project(proj, now=retry_at)
+        self.assertEqual(rs_retry["wake_dispatched"], 1)
+        why_retry = self._why(d["run_id"], repo)
+        ob_retry = why_retry["outbox"][0]
+        self.assertEqual(ob_retry["status"], "dispatched")
+        self.assertEqual(ob_retry["attempts"], 2)
+        self.assertEqual(ob_retry["wake_dispatched_at"], retry_at)
+        self.assertEqual(ob_retry["consume_due_at"], retry_at + 90)
+        self.assertEqual(why_retry["derived"]["flags"], ["WAITING_CONSUME"])
+        con = sqlite3.connect(str(qdb))
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM queued_items WHERE thread_id='tclk'").fetchone()[0], 2)
+        con.close()
+
+        # Evidence 1: queued row disappeared -> consumed; planner clock starts at consumed_at.
+        self.consume_queued_wakes()
+        why_consumed = self._why(d["run_id"], repo)
+        ob_c = why_consumed["outbox"][0]
+        consumed_at = ob_c["consumed_at"]
+        self.assertEqual(ob_c["status"], "consumed")
+        self.assertIsInstance(consumed_at, int)
+        self.assertEqual(why_consumed["derived"]["flags"], ["WAITING_PLANNER"])
+        self.assertEqual(why_consumed["derived"]["planner_due_at"], consumed_at + 600)
+        kinds_c = [e["kind"] for e in why_consumed["timeline"]]
+        self.assertEqual(kinds_c.count("wake_consumed"), 1)
+        cev = [e for e in why_consumed["timeline"] if e["kind"] == "wake_consumed"][-1]
+        self.assertEqual(cev["data"]["evidence"], "queue_row_gone")
+        self.assertEqual(cev["data"]["thread_id"], "tclk")
+
+        # STALLED only counts from consumed_at (not from dispatch time).
+        conn = connect_bus("wakeclock")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("UPDATE outbox SET sent_at = sent_at - 700, consumed_at = consumed_at - 700 WHERE run_id = ?", (d["run_id"],))
+        conn.execute("UPDATE events SET ts = ts - 700 WHERE run_id = ? AND kind = 'wake_consumed'", (d["run_id"],))
+        conn.execute("COMMIT")
+        conn.close()
+        why_stall_pre = self._why(d["run_id"], repo)
+        self.assertEqual(why_stall_pre["derived"]["flags"], ["STALLED"])
+        self.assertEqual(why_stall_pre["derived"]["planner_due_at"], consumed_at - 700 + 600)
+        rs_stall = reap_project(proj)
+        self.assertEqual(rs_stall["stalled_alerts"], 1)
+        why_stall = self._why(d["run_id"], repo)
+        self.assertEqual(why_stall["derived"]["flags"], ["STALLED"])
+        self.assertTrue(why_stall["derived"]["stalled_alerted"])
+        self.assertFalse(any("RESUME_" in f for f in why_stall["derived"]["flags"]))
+
+        # Evidence 2: rollout mtime/size advances (no queued row involved).
+        self.codex_mode_file.write_text("no_queue_row", encoding="utf-8")
+        roll_dir = self.codex_home / "sessions" / "2026" / "12" / "21"
+        roll_dir.mkdir(parents=True, exist_ok=True)
+        tclip = "tclip"
+        rollout = roll_dir / f"rollout-2026-12-21T00-00-00-{tclip}.jsonl"
+        rollout.write_text('{"type":"seed"}\n', encoding="utf-8")
+        d2 = json.loads(
+            self.run_cli("dispatch", "--to", "pull", "--from", f"codex:{tclip}", "--prompt-file", str(prompt), cwd=repo).stdout
+        )
+        c2 = json.loads(self.run_cli("claim", "--run", d2["run_id"], "--agent", "w", "--json", cwd=repo).stdout)
+        self.assertEqual(
+            self.run_cli(
+                "done", "--token", c2["attempt_token"], "--status", "succeeded", "--summary", "rollout case", cwd=repo
+            ).returncode,
+            0,
+        )
+        why_r1 = self._why(d2["run_id"], repo)
+        self.assertEqual(why_r1["derived"]["flags"], ["WAITING_CONSUME"])
+        with rollout.open("a", encoding="utf-8") as fh:
+            fh.write('{"type":"user_message","text":"wake consumed"}\n')
+        why_r2 = self._why(d2["run_id"], repo)
+        self.assertEqual(why_r2["outbox"][0]["status"], "consumed")
+        self.assertEqual(why_r2["derived"]["flags"], ["WAITING_PLANNER"])
+        rev = [e for e in why_r2["timeline"] if e["kind"] == "wake_consumed"][-1]
+        self.assertEqual(rev["data"]["evidence"], "rollout_advanced")
+        self.assertEqual(rev["data"]["thread_id"], tclip)
 
     def test_spawn_timeout_auto_retries_on_dirty_repo_when_snapshot_unchanged(self) -> None:
         repo = _init_git_repo(self.root / "dirtyretry")
@@ -1347,6 +1646,10 @@ raise SystemExit(1)
         c1 = json.loads(self.run_cli("claim", "--run", r1["run_id"], "--agent", "w1", "--session", "s1", "--json", cwd=repo).stdout)
         self.run_cli("done", "--token", c1["attempt_token"], "--status", "succeeded", "--summary", "first pass", cwd=repo)
         self.wait_for(lambda: len(self.read_wakes()) == 1)
+        why_pre = self._why(r1["run_id"], repo)
+        self.assertEqual(why_pre["derived"]["flags"], ["WAITING_CONSUME"])
+        self.assertEqual([e["kind"] for e in why_pre["timeline"]][-1], "wake_dispatched")
+        self.consume_queued_wakes()
         why1 = self._why(r1["run_id"], repo)
         self.assertEqual(
             [e["kind"] for e in why1["timeline"]],
@@ -1357,13 +1660,16 @@ raise SystemExit(1)
                 "attempt_started",
                 "attempt_finished",
                 "outbox_enqueued",
-                "outbox_sent",
+                "wake_dispatched",
+                "wake_consumed",
             ],
         )
         self.assertEqual(why1["timeline"][0]["data"]["dispatch_mode"], "pull")
         self.assertEqual(why1["timeline"][3]["data"]["via"], "claim")
         self.assertEqual(why1["timeline"][3]["actor"], "w1:s1")
         self.assertEqual(why1["timeline"][6]["data"]["wake_id"], why1["outbox"][0]["wake_id"])
+        self.assertEqual(why1["timeline"][7]["data"]["wake_id"], why1["outbox"][0]["wake_id"])
+        self.assertEqual(why1["timeline"][7]["data"]["evidence"], "queue_row_gone")
         self.assertEqual(why1["derived"]["flags"], ["WAITING_PLANNER"])
         self.assertTrue(why1["derived"]["waiting_planner"])
         self.assertFalse(why1["derived"]["stalled"])
@@ -1384,14 +1690,14 @@ raise SystemExit(1)
 
         text = self.run_cli("why", r1["run_id"], cwd=repo)
         self.assertEqual(text.returncode, 0, text.stderr)
-        for needle in ("TIMELINE (7 events)", "OUTBOX", "DIAGNOSIS", "NEXT", "flags: WAITING_PLANNER", "run_dispatched", "outbox_sent"):
+        for needle in ("TIMELINE (8 events)", "OUTBOX", "DIAGNOSIS", "NEXT", "flags: WAITING_PLANNER", "run_dispatched", "wake_consumed", "wake_clocks:"):
             self.assertIn(needle, text.stdout)
 
-        # Move the delivery into the past -> STALLED derives from events, reaper alerts once.
+        # Move the consumption into the past -> STALLED derives from clocks, reaper alerts once.
         conn = connect_bus("whyproj")
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute("UPDATE outbox SET sent_at = sent_at - 700 WHERE run_id = ?", (r1["run_id"],))
-        conn.execute("UPDATE events SET ts = ts - 700 WHERE run_id = ? AND kind = 'outbox_sent'", (r1["run_id"],))
+        conn.execute("UPDATE outbox SET sent_at = sent_at - 700, consumed_at = consumed_at - 700 WHERE run_id = ?", (r1["run_id"],))
+        conn.execute("UPDATE events SET ts = ts - 700 WHERE run_id = ? AND kind = 'wake_consumed'", (r1["run_id"],))
         conn.execute("COMMIT")
         conn.close()
         why1s = self._why(r1["run_id"], repo)
@@ -1463,6 +1769,7 @@ raise SystemExit(1)
         rs4v = reap_project(proj)
         self.assertEqual(rs4v["verify_started"], 1)
         self.wait_for(lambda: any(w["thread"] == "tw4" for w in self.read_wakes()))
+        self.consume_queued_wakes()
         why4b = self._why(r4["run_id"], repo)
         kinds4 = [e["kind"] for e in why4b["timeline"]]
         for kind in (
@@ -1472,7 +1779,8 @@ raise SystemExit(1)
             "verification_finished",
             "attempt_finished",
             "outbox_enqueued",
-            "outbox_sent",
+            "wake_dispatched",
+            "wake_consumed",
         ):
             self.assertIn(kind, kinds4)
         self.assertEqual(why4b["run"]["state"], "succeeded")
@@ -1539,6 +1847,7 @@ raise SystemExit(1)
         conn.close()
         self.assertIn("outbox_enqueued", kinds)
         self.assertNotIn("outbox_sent", kinds)
+        self.assertNotIn("wake_dispatched", kinds)
         why_mid = self._why(d["run_id"], repo)
         self.assertEqual(why_mid["derived"]["flags"], ["OUTBOX_PENDING"])
         self.assertTrue(any("is sending" in x for x in why_mid["diagnosis"]["reasons"]))
@@ -1547,31 +1856,37 @@ raise SystemExit(1)
         self.codex_mode_file.write_text("ok", encoding="utf-8")
         self.assertEqual(self.run_cli("ls", "--json", cwd=repo).returncode, 0)
         self.assertEqual(len(self.read_wakes()), 1)
-        self.assertEqual(reap_project(proj, now=int(time.time()) + 5)["outbox_sent"], 0)
+        self.assertEqual(reap_project(proj, now=int(time.time()) + 5)["wake_dispatched"], 0)
         self.assertEqual(len(self.read_wakes()), 1)
 
-        # After STALE_SENDING_S the reaper recovers the stuck row and delivers again:
+        # After STALE_SENDING_S the reaper recovers the stuck row and dispatches again:
         # at-least-once means the planner may see the same wake twice, with the same dedupe_key.
         now = int(time.time())
         rs = reap_project(proj, now=now + 61)
-        self.assertEqual(rs["outbox_sent"], 1)
+        self.assertEqual(rs["wake_dispatched"], 1)
         wakes = self.read_wakes()
         self.assertEqual(len(wakes), 2)
         self.assertEqual(wakes[0]["message"], wakes[1]["message"])
         self.assertIn(dedupe_key, wakes[1]["message"])
         self.assertIn("delivery=at-least-once", wakes[1]["message"])
-        why_done = self._why(d["run_id"], repo)
-        kinds2 = [e["kind"] for e in why_done["timeline"]]
+        why_wait = self._why(d["run_id"], repo)
+        kinds2 = [e["kind"] for e in why_wait["timeline"]]
         self.assertIn("outbox_recovered", kinds2)
-        self.assertEqual(kinds2.count("outbox_sent"), 1)
-        self.assertEqual(why_done["outbox"][0]["status"], "sent")
-        self.assertEqual(why_done["outbox"][0]["attempts"], 2)
+        self.assertEqual(kinds2.count("wake_dispatched"), 1)
+        self.assertEqual(why_wait["outbox"][0]["status"], "dispatched")
+        self.assertEqual(why_wait["outbox"][0]["attempts"], 2)
+        self.assertIn("WAITING_CONSUME", why_wait["derived"]["flags"])
+        # Consumption evidence by queued row disappearance: consumed and never delivered again.
+        self.consume_queued_wakes()
+        why_done = self._why(d["run_id"], repo)
+        kinds_done = [e["kind"] for e in why_done["timeline"]]
+        self.assertEqual(kinds_done.count("wake_consumed"), 1)
+        self.assertEqual(why_done["outbox"][0]["status"], "consumed")
         self.assertIn("WAITING_PLANNER", why_done["derived"]["flags"])
-        # Sent rows are never delivered again, and the terminal state is recorded exactly once.
         reap_project(proj, now=now + 300)
         time.sleep(0.2)
         self.assertEqual(len(self.read_wakes()), 2)
-        self.assertEqual(kinds2.count("attempt_finished"), 1)
+        self.assertEqual(kinds_done.count("attempt_finished"), 1)
 
     def test_waiting_planner_stalled_and_clear(self) -> None:
         repo = _init_git_repo(self.root / "stall")
@@ -1585,13 +1900,14 @@ raise SystemExit(1)
         c = json.loads(self.run_cli("claim", "--json", cwd=repo).stdout)
         self.run_cli("done", "--token", c["attempt_token"], "--status", "succeeded", cwd=repo)
         self.wait_for(lambda: len(self.read_wakes()) == 1)
+        self.consume_queued_wakes()
         self.assertEqual(self._why(d["run_id"], repo)["derived"]["flags"], ["WAITING_PLANNER"])
 
-        # Move the delivery past planner_grace_s (600s default) deterministically.
+        # Move the consumption past planner_grace_s (600s default) deterministically.
         conn = connect_bus("stall")
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute("UPDATE outbox SET sent_at = sent_at - 700 WHERE run_id = ?", (d["run_id"],))
-        conn.execute("UPDATE events SET ts = ts - 700 WHERE run_id = ? AND kind = 'outbox_sent'", (d["run_id"],))
+        conn.execute("UPDATE outbox SET sent_at = sent_at - 700, consumed_at = consumed_at - 700 WHERE run_id = ?", (d["run_id"],))
+        conn.execute("UPDATE events SET ts = ts - 700 WHERE run_id = ? AND kind = 'wake_consumed'", (d["run_id"],))
         conn.execute("COMMIT")
         conn.close()
         why_stalled = self._why(d["run_id"], repo)
@@ -1809,7 +2125,7 @@ raise SystemExit(1)
         ls_again = self.run_cli("ls", "--json", cwd=repo, env_extra=env_deg)
         self.assertEqual(ls_again.stderr.strip(), "")
         stats_manual = reap_project(get_project("modes"), now=int(time.time()) + 3600)
-        self.assertEqual((stats_manual["outbox_dead"], stats_manual["outbox_sent"]), (0, 0))
+        self.assertEqual((stats_manual["outbox_dead"], stats_manual["wake_dispatched"], stats_manual["wake_consumed"]), (0, 0, 0))
         why_after = self._why(dd["run_id"], repo)
         self.assertEqual(why_after["outbox"][0]["status"], "manual")
         self.assertEqual(why_after["outbox"][0]["attempts"], 0)
@@ -1931,7 +2247,8 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
         self.assertIn("RUN demo-0001  state=succeeded", res.stdout)
         self.assertIn("mode=spawn", res.stdout)
         self.assertIn("verification_finished", res.stdout)
-        self.assertIn("outbox_sent", res.stdout)
+        self.assertIn("wake_consumed", res.stdout)
+        self.assertIn("wake_dispatched", res.stdout)
         self.assertNotIn("workspace kept", res.stdout)
 
     def test_dsh_host_adapter_recipe_and_protocol(self) -> None:
@@ -2063,7 +2380,7 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
             dsh_host, "send_prompt", side_effect=AssertionError("dry-run must not send")
         ):
             dry = self.invoke_main(
-                "dispatch", "--to", "dsh", "--mode", "host", "--from", "codex:th",
+                "dispatch", "--to", "dsh", "--mode", "host", "--match-cwd", "--from", "codex:th",
                 "--prompt-file", str(prompt), "--dry-run", cwd=repo,
             )
         self.assertEqual(dry.returncode, 0, dry.stderr)
@@ -2089,7 +2406,7 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
         )
         with mock.patch.object(dsh_host, "list_sessions", return_value=stale_list):
             stale = self.invoke_main(
-                "dispatch", "--to", "dsh", "--mode", "host", "--from", "codex:th",
+                "dispatch", "--to", "dsh", "--mode", "host", "--match-cwd", "--from", "codex:th",
                 "--prompt-file", str(prompt), cwd=repo,
             )
         self.assertEqual(stale.returncode, 2)
@@ -2119,7 +2436,7 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
         )
         with mock.patch.object(dsh_host, "list_sessions", return_value=zero_list):
             zero = self.invoke_main(
-                "dispatch", "--to", "dsh", "--mode", "host", "--from", "codex:th",
+                "dispatch", "--to", "dsh", "--mode", "host", "--match-cwd", "--from", "codex:th",
                 "--prompt-file", str(prompt), cwd=repo,
             )
         self.assertEqual(zero.returncode, 2)
@@ -2140,7 +2457,7 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
         )
         with mock.patch.object(dsh_host, "list_sessions", return_value=amb_list):
             amb = self.invoke_main(
-                "dispatch", "--to", "dsh", "--mode", "host", "--from", "codex:th",
+                "dispatch", "--to", "dsh", "--mode", "host", "--match-cwd", "--from", "codex:th",
                 "--prompt-file", str(prompt), cwd=repo,
             )
         self.assertEqual(amb.returncode, 2)
@@ -2155,7 +2472,7 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
         down_list = dsh_host.SendResult(False, "not_running", "no process matching 'DeepSeek Harness'")
         with mock.patch.object(dsh_host, "list_sessions", return_value=down_list):
             deg = self.invoke_main(
-                "dispatch", "--to", "dsh", "--mode", "host", "--from", "codex:th",
+                "dispatch", "--to", "dsh", "--mode", "host", "--match-cwd", "--from", "codex:th",
                 "--prompt-file", str(prompt), cwd=repo,
             )
         self.assertEqual(deg.returncode, 0, deg.stderr)
@@ -2165,6 +2482,113 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
         self.assertIn("host session lookup failed", degj["degraded"])
         self.assertIn("claim_command", degj)
         self.assertEqual(degj["state"], "queued")
+
+        # Default host mode (no --session, no --match-cwd): dry-run announces dedicated session creation,
+        # never calling list_sessions/create_session.
+        with mock.patch.object(
+            dsh_host, "list_sessions", side_effect=AssertionError("default host must not list sessions")
+        ), mock.patch.object(
+            dsh_host, "create_session", side_effect=AssertionError("dry-run must not create")
+        ):
+            dry_new = self.invoke_main(
+                "dispatch", "--to", "dsh", "--mode", "host", "--from", "codex:th",
+                "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+            )
+        self.assertEqual(dry_new.returncode, 0, dry_new.stderr)
+        dnj = json.loads(dry_new.stdout)
+        self.assertEqual((dnj["dispatch_mode"], dnj["host_create_new"]), ("host", True))
+        self.assertIsNone(dnj["host_session_id"])
+        self.assertEqual(dnj["host_session_title"], "<run_id>")
+
+        # Default host creates a dedicated session, renames title=run_id, injects token;
+        # accept archives it best-effort (only for dedicated sessions).
+        created_calls: list[str] = []
+        renamed_calls: list[tuple[str, str]] = []
+        archived_calls: list[str] = []
+        dedicated_sent: list[tuple[str, str]] = []
+
+        def fake_create(cwd, log=None):
+            created_calls.append(cwd)
+            return dsh_host.SendResult(True, "ok", "created", "s-dedicated", diagnostics={"port": 12345})
+
+        def fake_rename(session_id, title, log=None):
+            renamed_calls.append((session_id, title))
+            return dsh_host.SendResult(True, "ok", "renamed", session_id, diagnostics={"port": 12345})
+
+        def fake_archive(session_id, stop_activity=False, log=None):
+            archived_calls.append(session_id)
+            return dsh_host.SendResult(True, "ok", "archived", session_id, diagnostics={"port": 12345})
+
+        def fake_send_dedicated(session_id, text, log=None):
+            dedicated_sent.append((session_id, text))
+            return dsh_host.SendResult(True, "ok", "accepted", session_id, diagnostics={"port": 12345})
+
+        with mock.patch.object(
+            dsh_host, "list_sessions", side_effect=AssertionError("default host must not list sessions")
+        ), mock.patch.object(dsh_host, "create_session", side_effect=fake_create), mock.patch.object(
+            dsh_host, "rename_session", side_effect=fake_rename
+        ), mock.patch.object(
+            dsh_host, "archive_session", side_effect=fake_archive
+        ), mock.patch.object(dsh_host, "send_prompt", side_effect=fake_send_dedicated):
+            disp_new = self.invoke_main(
+                "dispatch", "--to", "dsh", "--mode", "host", "--from", "codex:th",
+                "--prompt-file", str(prompt), cwd=repo,
+            )
+        self.assertEqual(disp_new.returncode, 0, disp_new.stderr)
+        adj = json.loads(disp_new.stdout)
+        self.assertEqual(adj["host_session_id"], "s-dedicated")
+        self.assertTrue(adj["host_session_dedicated"])
+        self.assertEqual(adj["host_session_title"], adj["run_id"])
+        self.assertEqual(adj["host_session_rename"]["ok"], True)
+        self.assertEqual(created_calls, [repo_cwd])
+        self.assertEqual(renamed_calls, [("s-dedicated", adj["run_id"])])
+        self.assertEqual(dedicated_sent[0][0], "s-dedicated")
+        why_new = self._why(adj["run_id"], repo)
+        kinds_new = [e["kind"] for e in why_new["timeline"]]
+        self.assertIn("host_session_renamed", kinds_new)
+        rd_new = [e for e in why_new["timeline"] if e["kind"] == "run_dispatched"][-1]
+        self.assertTrue(rd_new["data"]["host_session_dedicated"])
+        # terminal + accept -> archive, note recorded.
+        conn = connect_bus("hostp")
+        att_new = conn.execute("SELECT * FROM attempts WHERE run_id = ?", (adj["run_id"],)).fetchone()
+        conn.close()
+        done_new = self.run_cli(
+            "done", "--token", att_new["attempt_token"], "--status", "succeeded", "--summary", "dedicated done", cwd=repo
+        )
+        self.assertEqual(done_new.returncode, 0, done_new.stderr)
+        with mock.patch.object(dsh_host, "archive_session", side_effect=fake_archive):
+            acc_new = self.invoke_main("accept", "--run", adj["run_id"], "--note", "dedicated ok", cwd=repo)
+        self.assertEqual(acc_new.returncode, 0, acc_new.stderr)
+        accj = json.loads(acc_new.stdout)
+        self.assertEqual(accj["note"], "dedicated ok")
+        self.assertEqual(accj["host_session_archive"]["ok"], True)
+        self.assertEqual(archived_calls, ["s-dedicated"])
+        why_acc = self._why(adj["run_id"], repo)
+        self.assertIn("host_session_archived", [e["kind"] for e in why_acc["timeline"]])
+        self.assertEqual(why_acc["derived"]["acceptance_note"], "dedicated ok")
+
+        # Session creation failure -> degrade to pull (claimable, no host events).
+        with mock.patch.object(
+            dsh_host, "create_session",
+            return_value=dsh_host.SendResult(False, "not_running", "no app"),
+        ), mock.patch.object(
+            dsh_host, "list_sessions", side_effect=AssertionError("default host must not list sessions")
+        ):
+            deg_create = self.invoke_main(
+                "dispatch", "--to", "dsh", "--mode", "host", "--from", "codex:th",
+                "--prompt-file", str(prompt), cwd=repo,
+            )
+        self.assertEqual(deg_create.returncode, 0, deg_create.stderr)
+        dcj = json.loads(deg_create.stdout)
+        self.assertEqual((dcj["requested_mode"], dcj["dispatch_mode"], dcj["state"]), ("host", "pull", "queued"))
+        self.assertIn("host session creation failed", dcj["degraded"])
+        self.assertIn("claim_command", dcj)
+        dc_conn = connect_bus("hostp")
+        dc_run = dc_conn.execute("SELECT * FROM runs WHERE run_id = ?", (dcj["run_id"],)).fetchone()
+        dc_att = dc_conn.execute("SELECT * FROM attempts WHERE run_id = ?", (dcj["run_id"],)).fetchone()
+        dc_conn.close()
+        self.assertEqual((dc_run["state"], dc_run["dsh_session_id"]), ("queued", None))
+        self.assertEqual((dc_att["dispatch_mode"], dc_att["status"]), ("pull", "queued"))
 
         # explicit --session injects the prompt with embedded attempt token; worker need NOT claim.
         sent_calls: list[tuple[str, str]] = []
@@ -2214,8 +2638,14 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
         token = att["attempt_token"]
         done_h = self.run_cli("done", "--token", token, "--status", "succeeded", "--summary", "host worker done", cwd=repo)
         self.assertEqual(done_h.returncode, 0, done_h.stderr)
-        self.wait_for(lambda: len(self.read_wakes()) == 1)
+        self.wait_for(lambda: len(self.read_wakes()) >= 2)
         self.assertEqual(self._why(dj2["run_id"], repo)["run"]["state"], "succeeded")
+        # Accepted explicit-session run must NOT archive (not dedicated).
+        with mock.patch.object(dsh_host, "archive_session", side_effect=fake_archive):
+            acc_explicit = self.invoke_main("accept", "--run", dj2["run_id"], "--note", "explicit ok", cwd=repo)
+        self.assertEqual(acc_explicit.returncode, 0, acc_explicit.stderr)
+        self.assertNotIn("host_session_archive", json.loads(acc_explicit.stdout))
+        self.assertEqual(archived_calls, ["s-dedicated"])
 
         # explicit --session + host send failure -> notification + printed pasteable text; run stays usable.
         def fake_fail(session_id, text, log=None):
@@ -2293,7 +2723,7 @@ kind = "dsh-host"
             dsh_host, "send_prompt", side_effect=AssertionError("dry-run must not send")
         ):
             dry_mode = self.invoke_main(
-                "dispatch", "--to", "dsh", "--from", "codex:th", "--prompt-file", str(prompt),
+                "dispatch", "--to", "dsh", "--match-cwd", "--from", "codex:th", "--prompt-file", str(prompt),
                 "--dry-run", cwd=repo, env_extra={"AGENTBUS_AGENTS_TOML": str(host_toml)},
             )
         self.assertEqual(dry_mode.returncode, 0, dry_mode.stderr)

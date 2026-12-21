@@ -107,6 +107,11 @@ CREATE TABLE IF NOT EXISTS outbox (
   last_error         TEXT,
   created_at         INTEGER NOT NULL,
   sent_at            INTEGER,
+  wake_dispatched_at INTEGER,
+  consume_due_at     INTEGER,
+  consumed_at        INTEGER,
+  dispatch_meta_json TEXT,
+  unconsumed_notified_at INTEGER,
   UNIQUE(run_id, attempt_id, event_type)
 );
 
@@ -153,6 +158,16 @@ def _migrate_bus(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE attempts ADD COLUMN claimed_at_ns INTEGER")
         if "start_porcelain" not in att_cols:
             conn.execute("ALTER TABLE attempts ADD COLUMN start_porcelain TEXT")
+        ob_cols = _table_columns(conn, "outbox")
+        for col in (
+            "wake_dispatched_at",
+            "consume_due_at",
+            "consumed_at",
+            "dispatch_meta_json",
+            "unconsumed_notified_at",
+        ):
+            if col not in ob_cols:
+                conn.execute(f"ALTER TABLE outbox ADD COLUMN {col} {'TEXT' if col == 'dispatch_meta_json' else 'INTEGER'}")
 
         # Give pre-upgrade queued attempts a concrete deadline so nothing sits queued forever.
         conn.execute(
@@ -390,6 +405,21 @@ def _migrate_bus(conn: sqlite3.Connection) -> None:
                 "INSERT INTO events (run_id, attempt_id, ts, actor, kind, data_json) VALUES (?, ?, ?, ?, ?, ?)",
                 (rid, aid, ts, actor, kind, data_json),
             )
+
+        # Legacy rows written before wake-consumption measurement: old `sent`
+        # rows are grandfathered as consumed so historical runs keep their view.
+        # New dispatches stay `dispatched` until local evidence proves consumption.
+        conn.execute(
+            """
+            UPDATE outbox
+            SET status = 'consumed',
+                wake_dispatched_at = COALESCE(wake_dispatched_at, sent_at, created_at),
+                consume_due_at = COALESCE(consume_due_at, COALESCE(sent_at, created_at) + 90),
+                consumed_at = COALESCE(consumed_at, sent_at, created_at),
+                sent_at = COALESCE(sent_at, consumed_at, created_at)
+            WHERE status = 'sent'
+            """
+        )
 
         # WAITING_PLANNER/STALLED are derived now; clear stale v0 denormalized fields once.
         conn.execute(

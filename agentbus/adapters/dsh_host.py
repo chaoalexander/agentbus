@@ -362,6 +362,62 @@ def list_sessions(log: Callable[[str], None] = lambda _: None) -> SendResult:
                       diagnostics={"port": c.port, "items": items})
 
 
+def _call_rpc(
+    method: str, args: dict, log: Callable[[str], None] = lambda _: None
+) -> SendResult:
+    try:
+        c = connect(log=log)
+    except HostError as e:
+        return SendResult(False, e.kind, e.detail)
+    code, resp = rpc(c.port, method, args, c.cookie)
+    if code in (401, 403):
+        try:
+            c2 = connect(force=True, log=log)
+            code, resp = rpc(c2.port, method, args, c2.cookie)
+            c = c2
+        except HostError as e:
+            return SendResult(False, e.kind, e.detail)
+    if code == 200 and _result_ok(resp):
+        value = _result_value(resp)
+        return SendResult(True, "ok", "ok", diagnostics={"port": c.port, "value": value})
+    kind = "auth" if code in (401, 403) else ("api" if code else "not_running")
+    return SendResult(False, kind, f"http={code} {_result_error(resp)}", diagnostics={"port": c.port})
+
+
+def create_session(cwd: str, log: Callable[[str], None] = lambda _: None) -> SendResult:
+    """Create one dedicated desktop session bound to cwd (used by host mode)."""
+    res = _call_rpc("session/create", {"request": {"cwd": cwd}}, log)
+    if not res.ok:
+        return res
+    value = res.diagnostics.get("value") or {}
+    sid = value.get("sessionId") if isinstance(value, dict) else None
+    if not isinstance(sid, str) or not sid.strip():
+        return SendResult(False, "api", "session/create returned no sessionId")
+    return SendResult(True, "ok", "created", sid.strip(), diagnostics={"port": res.diagnostics.get("port")})
+
+
+def rename_session(
+    session_id: str, title: str, log: Callable[[str], None] = lambda _: None
+) -> SendResult:
+    res = _call_rpc("session/rename", {"request": {"sessionId": session_id, "title": title}}, log)
+    if res.ok:
+        return SendResult(True, "ok", "renamed", session_id, diagnostics={"port": res.diagnostics.get("port")})
+    return SendResult(False, res.kind, res.detail, session_id, diagnostics=res.diagnostics)
+
+
+def archive_session(
+    session_id: str,
+    *,
+    stop_activity: bool = False,
+    log: Callable[[str], None] = lambda _: None,
+) -> SendResult:
+    args = {"request": {"sessionId": session_id, "stopActivity": bool(stop_activity)}}
+    res = _call_rpc("workspace/archiveSession", args, log)
+    if res.ok:
+        return SendResult(True, "ok", "archived", session_id, diagnostics={"port": res.diagnostics.get("port")})
+    return SendResult(False, res.kind, res.detail, session_id, diagnostics=res.diagnostics)
+
+
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(description="DSH host adapter self-test")

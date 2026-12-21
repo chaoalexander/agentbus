@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import json
 import shlex
 import sys
 import time
@@ -52,6 +54,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         verify_timeout_raw=args.verify_timeout,
         max_retries_override=args.max_retries,
         mode=args.mode,
+        match_host_cwd=bool(getattr(args, "match_cwd", False)),
         check_live_codex=True,
     )
     mode = plan.dispatch_mode
@@ -81,6 +84,9 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         elif mode == "host":
             dry["host_adapter"] = "dsh-host"
             dry["host_session_id"] = plan.host_session
+            dry["host_create_new"] = plan.host_create_new
+            if plan.host_create_new:
+                dry["host_session_title"] = "<run_id>"
             if plan.host_session_match:
                 dry["host_session_match"] = plan.host_session_match
                 notice = _host_match_notice(plan.host_session_match)
@@ -88,7 +94,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                     print(notice, file=sys.stderr)
             dry["host_request"] = {
                 "endpoint": "POST /api/session/prompt",
-                "session_id": plan.host_session,
+                "session_id": plan.host_session or "<created at dispatch>",
                 "mode": "queue",
             }
             dry["attempt_token_embedded_in_prompt"] = True
@@ -102,11 +108,33 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         _print_json(dry)
         return 0
 
+    host_session = plan.host_session
+    host_dedicated = False
+    if mode == "host" and plan.host_create_new:
+        created = dsh_host.create_session(str(proj.root_path))
+        if created.ok and created.session_id:
+            host_session = created.session_id
+            host_dedicated = True
+            plan = dataclasses.replace(plan, host_session=host_session)
+        else:
+            degraded = (
+                f"host session creation failed for '{plan.target_agent}' "
+                f"({created.kind}: {created.detail[:160]}); degraded to pull mode (manual claim)"
+            )
+            mode = "pull"
+            host_session = None
+            plan = dataclasses.replace(
+                plan,
+                dispatch_mode="pull",
+                degraded=degraded,
+                warnings=tuple(plan.warnings) + (degraded,),
+                host_session=None,
+            )
+
     now = int(time.time())
     caller_ident = f"{plan.caller_agent}:{plan.caller_session_id}"
     queued_until: int | None = None
     lease_until: int | None = None
-    host_session = plan.host_session
     session_id_for_run = host_session if mode == "host" else plan.dsh_session_id
 
     conn = connect_bus(proj.project_id)
@@ -245,6 +273,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                     "requested_mode": plan.requested_mode,
                     "degraded": plan.degraded,
                     "target_session_id": host_session if mode == "host" else None,
+                    "host_session_dedicated": bool(mode == "host" and host_dedicated),
                 },
                 ts=now,
             )
@@ -320,6 +349,25 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             notice = _host_match_notice(plan.host_session_match)
             if notice:
                 print(notice, file=sys.stderr)
+        rename_result: dict[str, Any] | None = None
+        if host_dedicated:
+            rr = dsh_host.rename_session(host_session, run_id)
+            rename_result = {"ok": rr.ok, "kind": rr.kind, "detail": rr.detail, "title": run_id}
+            rconn = connect_bus(proj.project_id)
+            try:
+                rconn.execute("BEGIN IMMEDIATE")
+                log_event(
+                    rconn,
+                    kind="host_session_renamed" if rr.ok else "host_session_rename_failed",
+                    run_id=run_id,
+                    attempt_id=attempt_id,
+                    actor="host",
+                    data={"session_id": host_session, "title": run_id, "kind": rr.kind, "detail": rr.detail},
+                    ts=int(time.time()),
+                )
+                rconn.execute("COMMIT")
+            finally:
+                rconn.close()
         full_prompt = build_dsh_prompt(
             original_prompt=plan.prompt_text,
             project_id=proj.project_id,
@@ -379,6 +427,11 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         }
         if plan.host_session_match:
             host_out["host_session_match"] = plan.host_session_match
+        if host_dedicated:
+            host_out["host_session_dedicated"] = True
+            host_out["host_session_title"] = run_id
+        if rename_result is not None:
+            host_out["host_session_rename"] = rename_result
         if host_delivery == "fallback":
             host_out["host_failure_kind"] = err_kind
             notify(
@@ -456,6 +509,7 @@ def register(sub) -> None:
     p.add_argument("--model", help="Rejected for dsh (headless CLI has no --model flag).")
     p.add_argument("--profile", help="DSH profile (must match pinned profile).")
     p.add_argument("--session", "--session-id", dest="session_id", help="Target DSH session ID (host: injected into it; spawn: adopted headless session).")
+    p.add_argument("--match-cwd", action="store_true", help="Host mode: auto-match an existing session by cwd instead of creating a dedicated session.")
     p.add_argument("--permission-mode", help="DSH permission preset (default: workspace-write).")
     p.add_argument("--approval-policy", choices=("ask", "never"), help="DSH approval policy.")
     p.add_argument("--lease", help="Override lease duration (e.g. 30m).")

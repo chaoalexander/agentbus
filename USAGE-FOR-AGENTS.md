@@ -24,8 +24,9 @@ agentbus dispatch --to dsh --prompt-file task.md [--verify "<cmd>"] [--queue-tim
 # Opt-in spawn mode: agentbus launches a fresh headless worker (requires [agents.dsh.spawn])
 agentbus dispatch --to dsh --mode spawn --prompt-file task.md [--verify "<cmd>"]
 
-# Opt-in host mode: inject the prompt (token embedded) into an existing desktop DSH session
-agentbus dispatch --to dsh --mode host [--session <SESSION_ID>] --prompt-file task.md
+# Opt-in host mode: default creates a dedicated desktop DSH session titled <run_id>
+# Optional: --session <id> targets an existing session; --match-cwd opts into cwd matching (24h stale rule)
+agentbus dispatch --to dsh --mode host [--session <SESSION_ID> | --match-cwd] --prompt-file task.md
 
 # Generic manual pull target
 agentbus dispatch --to pull --prompt-file task.md
@@ -36,7 +37,7 @@ agentbus dispatch --to dsh --mode spawn --prompt-file task.md --dry-run
 
 - **`pull` is the default for every agent**; `spawn` and `host` are opt-in per agent in `agents.toml` (`mode = "spawn" | "host"`) or via `--mode`. `--mode spawn` without a configured spawn adapter degrades to pull (`requested_mode`/`dispatch_mode`/`degraded` in JSON). Spawn-only flags (`--model`, `--profile`, `--permission-mode`, `--approval-policy`) are rejected in pull/host mode rather than silently ignored.
 - **Spawn never takes over a GUI-owned session.** Before launching with `--session-id <SID>`, preflight inspects that DSH session's event log for `agent-preset/selected`. If present (the session has been messaged from the GUI/Host), dispatch fails with `session_preset_locked` and a manual pull/host fix command — **do not retry spawn**. Merely opening a session records nothing; quitting the App still allows takeover.
-- **Host mode is best-effort.** Without `--session`, agentbus calls `session/list` and matches sessions by the project cwd; it prints the matched session's `title` + `updatedAt`. Zero matches (`host_session_not_found`), multiple matches, or a single match whose `updatedAt` is older than 24h (`host_session_ambiguous`, `details.reason=stale_over_24h`) fail closed listing candidates — pass `--session <SESSION_ID>` explicitly. When a session is known, the attempt is created `running` with its token embedded in the injected prompt, so the worker does **not** call `claim`. If the host is unreachable during lookup without `--session`, dispatch degrades to pull; if injection fails after the run is created, the run stays `running`, a notification is sent, and the full pasteable prompt (token included) is printed to stderr and saved to `fallback_prompt_path`. Host is never the default/only path.
+- **Host mode is best-effort.** By default (no `--session`, no `--match-cwd`), agentbus calls `session/create` with the project root and renames the new session to the `run_id` (`session/rename`); if session creation fails, dispatch degrades to pull (`degraded` explains why, run is queued/claimable). With `--match-cwd`, agentbus calls `session/list` and matches sessions by the project cwd, printing the matched `title` + `updatedAt`; zero matches (`host_session_not_found`), multiple matches, or a single match whose `updatedAt` is older than 24h (`host_session_ambiguous`, `details.reason=stale_over_24h`) fail closed listing candidates — pass `--session <SESSION_ID>` explicitly. Explicit `--session` targets an existing session and bypasses listing. When a session is known, the attempt is created `running` with its token embedded in the injected prompt, so the worker does **not** call `claim`; if injection fails after the run is created, the run stays `running`, a notification is sent, and the full pasteable prompt (token included) is printed to stderr and saved to `fallback_prompt_path`. Dedicated sessions are archived best-effort when the planner accepts the run. Host is never the default/only path.
 - `--model` is always rejected for DSH: its headless CLI has no `--model` flag; model choice is pinned by profile.
 - Every queued task must be claimed before `queued_until` (`--queue-timeout`, default 60m). If nobody claims it, the reaper or the next `claim` records `TIMEOUT` (`failure_class=queue_timeout`) and wakes the caller — nothing waits silently.
 - If the caller agent has no `send` adapter declared, dispatch still succeeds and adds a warning: terminal wakes will degrade to notification + pasteable text (`MANUAL_WAKE`).
@@ -62,6 +63,7 @@ agentbus done --token <ATTEMPT_TOKEN> --status succeeded|failed|blocked \
 ```
 
 - Use the token from `claim`, a spawn prompt, or the injected host/fallback prompt. Never guess the active attempt.
+- **Sandboxed worker contract (write a file)**: if the bus DB / global registry is unreachable (workspace-write sandbox), `agentbus done` writes `0600` `<git-common-dir>/agentbus/receipts/<token>.json` inside the repo and exits 0 with `receipt_fallback: true`. Do **not** retry or request sandbox escalation — the reaper settles the receipt on its next sweep (`receipt_settled`). Project resolution uses cwd + `.git/agentbus.json`; no global registry access is needed.
 - Never report `succeeded` if required steps or tests failed.
 - Exiting without calling `done` yields `ORPHANED` or `TIMEOUT`, never `SUCCEEDED`.
 - Duplicate `done` for the same recorded attempt is ignored without sending another wake.
@@ -78,25 +80,25 @@ Each terminal non-cancelled run carries an `ACCEPT` column / `acceptance` JSON f
 
 | Flag | Meaning |
 |---|---|
-| `WAITING_PLANNER` | terminal wake delivered; waiting for that caller to acknowledge within `planner_grace_s` |
-| `STALLED` | `WAITING_PLANNER` passed `planner_grace_s`; reaper records a `stalled_alert` |
+| `WAITING_CONSUME` | wake dispatched (`codex queue` exit 0) but no local consumption evidence yet; due at `wake_dispatched_at + 90s` |
+| `WAKE_UNCONSUMED` | `consume_due_at` passed with no evidence (`queued_items` row still present, rollout unchanged); notified + retried every 5 min; open the codex thread |
+| `WAITING_PLANNER` | wake consumption confirmed (`queued_items` row gone or rollout mtime/size advanced); waiting for that caller to acknowledge within `planner_grace_s` from `consumed_at` |
+| `STALLED` | `consumed_at + planner_grace_s` passed; reaper records a `stalled_alert` |
 | `QUEUE_EXPIRED` | queued attempt passed `queued_until`; reaper/claim will mark `TIMEOUT` |
-| `OUTBOX_PENDING` | wake delivery pending or being retried |
+| `OUTBOX_PENDING` | wake delivery pending/sending or being retried (including an `unconsumed` retry) |
 | `DEAD_OUTBOX` | wake delivery exhausted retries; fix the channel and act manually |
 | `MANUAL_WAKE` | no automatic `send` path / host delivery failed; wake text must be pasted manually |
-| `RESUME_WARN` | codex accepted the wake, its `--resume` warned, and no Desktop app-server/daemon consumer was detected |
-| `RESUME_INFO` | same resume warning, but a Codex Desktop app-server/daemon is running and will drain the queue (informational only) |
 
 ## 5. Planner acknowledgements — `accept` / `reject`
 
 ```bash
-agentbus accept --run <run-id>
+agentbus accept --run <run-id> [--note "<optional acceptance note>"]
 agentbus reject --run <run-id> --reason "<why it is rejected>"
 ```
 
 - After a terminal outcome and its wake, acknowledge the result with `accept` or `reject` (reason required and non-empty). Both append `run_accepted` / `run_rejected` events and clear `WAITING_PLANNER` / `STALLED` — an accepted task never raises a false STALLED alert.
 - Only terminal non-cancelled runs can be accepted or rejected (`run_not_terminal` / `run_cancelled` otherwise). Rejecting records the verdict but does not rewrite run history; dispatch a `--retry-of <run-id>` run or resume manually if rework is needed.
-- `ls` distinguishes all three: `unaccepted` / `accepted` / `rejected`.
+- `ls` distinguishes all three: `unaccepted` / `accepted` / `rejected`. `accept --note` stores the note in the `run_accepted` event (`acceptance_note`). Accepting a dedicated host-mode run archives its session best-effort (explicit `--session`/`--match-cwd` sessions are never archived).
 
 ## Handling `ACTION_REQUIRED` Wake Messages
 

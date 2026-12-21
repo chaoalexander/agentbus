@@ -42,9 +42,15 @@ def _collect_project_rows(project_id: str, codex_bin_cfg: str | None, now: int) 
                     "summary": (att["summary"] if att and att["summary"] else ""),
                     "queue_expired": derived["queue_expired"],
                     "waiting_planner": derived["waiting_planner"],
+                    "waiting_consume": derived.get("waiting_consume", False),
+                    "wake_unconsumed": derived.get("wake_unconsumed", False),
+                    "wake_dispatched_at": derived.get("wake_dispatched_at"),
+                    "consume_due_at": derived.get("consume_due_at"),
+                    "consumed_at": derived.get("consumed_at"),
                     "stalled": derived["stalled"],
                     "acceptance": derived["acceptance"],
                     "acceptance_reason": derived["acceptance_reason"],
+                    "acceptance_note": derived.get("acceptance_note"),
                 }
             )
         return items

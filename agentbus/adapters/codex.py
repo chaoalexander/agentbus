@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -79,42 +81,122 @@ def resolve_codex_bin(
     return None, notes
 
 
-def codex_wake_consumer() -> str | None:
-    """
-    Detect a running Codex consumer that drains `queue_1.sqlite` itself:
-      - "desktop": Codex Desktop / ChatGPT.app bundled app-server
-      - "daemon":  any other codex app-server / daemon process
+def codex_home() -> Path:
+    raw = os.environ.get("CODEX_HOME")
+    return Path(raw).expanduser() if raw else Path.home() / ".codex"
 
-    When one is running, `codex queue --resume` still exits 0 with a resume
-    warning, but the queued message is picked up automatically -> RESUME_INFO
-    instead of RESUME_WARN. Env override `AGENTBUS_CODEX_WAKE_CONSUMER` is for
-    deterministic tests ("none"/"desktop"/"daemon").
-    """
-    override = os.environ.get("AGENTBUS_CODEX_WAKE_CONSUMER")
-    if override is not None:
-        val = override.strip().lower()
-        return None if val in ("", "none", "0", "false", "off", "no") else val
+
+def _rollout_info(path: Path) -> dict[str, Any] | None:
     try:
-        res = subprocess.run(
-            ["ps", "-axo", "command="],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
+        st = path.stat()
+    except OSError:
+        return None
+    return {"path": str(path), "mtime_ns": st.st_mtime_ns, "size": st.st_size}
+
+
+def _newest_rollout_info(sessions_dir: Path, thread_id: str) -> dict[str, Any] | None:
+    if not thread_id or not sessions_dir.is_dir():
+        return None
+    best: dict[str, Any] | None = None
+    best_mtime = -1
+    try:
+        candidates = sessions_dir.rglob("*.jsonl")
+        for p in candidates:
+            if thread_id not in p.name:
+                continue
+            info = _rollout_info(p)
+            if info is not None and int(info["mtime_ns"]) > best_mtime:
+                best, best_mtime = info, int(info["mtime_ns"])
+    except OSError:
+        return None
+    return best
+
+
+def capture_dispatch_baseline(thread_id: str) -> dict[str, Any]:
+    """Capture local, zero-quota consumption evidence baseline BEFORE `codex queue`."""
+    home = codex_home()
+    sessions_dir = home / "sessions"
+    rollout = _newest_rollout_info(sessions_dir, thread_id)
+    return {
+        "queue_db": str(home / "queue_1.sqlite"),
+        "sessions_dir": str(sessions_dir),
+        "rollout": rollout,
+        "captured_at": int(time.time()),
+    }
+
+
+def _queue_row_present(queue_db: str | None, thread_id: str, wake_id: str) -> bool | None:
+    if not queue_db:
+        return None
+    path = Path(str(queue_db))
+    if not path.is_file():
+        return None
+    try:
+        con = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1.0)
+        try:
+            row = con.execute(
+                "SELECT COUNT(*) FROM queued_items WHERE thread_id = ? AND payload_json LIKE ?",
+                (thread_id, f"%{wake_id}%"),
+            ).fetchone()
+            return bool(row and int(row[0]) > 0)
+        finally:
+            con.close()
     except Exception:
         return None
-    for line in res.stdout.splitlines():
-        low = line.lower()
-        if "codex" not in low:
-            continue
-        if "app-server" in low:
-            if any(marker in low for marker in ("codexcli.app/", "/chatgpt.app/", "codex framework", "codex.app/")):
-                return "desktop"
-            return "daemon"
-        if "daemon" in low:
-            return "daemon"
-    return None
+
+
+def finalize_dispatch_meta(meta: dict[str, Any], *, thread_id: str, wake_id: str) -> dict[str, Any]:
+    present = _queue_row_present(meta.get("queue_db"), thread_id, wake_id)
+    out = dict(meta)
+    out["queued_row_present_at_dispatch"] = present
+    return out
+
+
+def check_wake_consumption(
+    *,
+    thread_id: str,
+    wake_id: str,
+    dispatch_meta: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """
+    Local zero-quota consumption evidence for a dispatched codex wake:
+      - the thread's queued_items row (matching wake_id) disappeared, OR
+      - rollout mtime/size advanced compared with the pre-dispatch baseline.
+    A still-present queued row is definitive negative evidence.
+    """
+    meta = dispatch_meta if isinstance(dispatch_meta, dict) else {}
+    qdb = meta.get("queue_db")
+    present_now = _queue_row_present(qdb, thread_id, wake_id) if qdb else None
+    baseline_rollout = meta.get("rollout") if isinstance(meta.get("rollout"), dict) else None
+    sessions_dir_raw = meta.get("sessions_dir")
+    current_rollout: dict[str, Any] | None = None
+    if baseline_rollout and baseline_rollout.get("path"):
+        current_rollout = _rollout_info(Path(str(baseline_rollout["path"])))
+    elif sessions_dir_raw:
+        current_rollout = _newest_rollout_info(Path(str(sessions_dir_raw)), thread_id)
+    rollout_advanced = False
+    if baseline_rollout and baseline_rollout.get("path"):
+        if current_rollout is not None:
+            rollout_advanced = (
+                current_rollout["path"] != baseline_rollout.get("path")
+                or int(current_rollout["mtime_ns"]) != int(baseline_rollout.get("mtime_ns", -1))
+                or int(current_rollout["size"]) != int(baseline_rollout.get("size", -1))
+            )
+    else:
+        # No rollout existed before dispatch; a rollout for this thread appearing now counts as advance.
+        rollout_advanced = current_rollout is not None
+    base = {
+        "queue_row_present_now": present_now,
+        "queued_row_present_at_dispatch": meta.get("queued_row_present_at_dispatch"),
+        "rollout_advanced": rollout_advanced,
+    }
+    if present_now is True:
+        return {"consumed": False, "evidence": "queue_row_present", **base}
+    if meta.get("queued_row_present_at_dispatch") is True and present_now is False:
+        return {"consumed": True, "evidence": "queue_row_gone", **base}
+    if rollout_advanced:
+        return {"consumed": True, "evidence": "rollout_advanced", **base}
+    return {"consumed": False, "evidence": "no_evidence", **base}
 
 
 def send_with_adapter(

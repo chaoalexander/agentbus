@@ -21,6 +21,7 @@ from .config import (
 from .events import derive_run_status, log_event
 from .gitinfo import snapshot_git
 from .notify import notify
+from .receipts import settle_receipts
 from .registry import ProjectRecord, list_projects
 from .store import (
     connect_bus,
@@ -330,9 +331,12 @@ def reap_project(proj: ProjectRecord, *, now: int | None = None, spawn_workers: 
         "auto_retries": 0,
         "orphaned": 0,
         "respawned_queued": 0,
-        "outbox_sent": 0,
+        "wake_dispatched": 0,
+        "wake_consumed": 0,
+        "wake_unconsumed": 0,
         "outbox_dead": 0,
         "stalled_alerts": 0,
+        "receipts_settled": 0,
     }
     lock_path = project_reap_lock_path(proj.project_id)
     lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
@@ -341,6 +345,10 @@ def reap_project(proj: ProjectRecord, *, now: int | None = None, spawn_workers: 
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return stats
+
+        # 0. Settle worker-written receipt files (sandbox fallback) before anything else.
+        receipt_stats = settle_receipts(proj, now=ts)
+        stats["receipts_settled"] += receipt_stats["settled"]
 
         conn = connect_bus(proj.project_id)
         try:
@@ -771,7 +779,9 @@ def reap_project(proj: ProjectRecord, *, now: int | None = None, spawn_workers: 
 
         # 8. Drain outbox outside DB locks.
         out_stats = drain_outbox_for_project(proj.project_id, proj.config.get("codex_bin"), now=ts)
-        stats["outbox_sent"] += out_stats["sent"]
+        stats["wake_dispatched"] += out_stats["dispatched"]
+        stats["wake_consumed"] += out_stats["consumed"]
+        stats["wake_unconsumed"] += out_stats["unconsumed"]
         stats["outbox_dead"] += out_stats["dead"]
         return stats
     finally:
