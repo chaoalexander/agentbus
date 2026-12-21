@@ -133,7 +133,7 @@ def _init_git_repo(path: Path) -> Path:
 
 class AgentBusTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self.tmp.name)
         self.home = self.root / "agentbus_home"
         self.bin_dir = self.root / "bin"
@@ -260,7 +260,9 @@ elif mode == "call_done":
 elif mode == "sleep_clean":
     time.sleep(30)
 elif mode == "sleep_dirty":
-    pathlib.Path("partial.txt").write_text("half done\\n", encoding="utf-8")
+    m = re.search(r"attempt_id:\\s+(\\S+)", prompt)
+    name = f"partial-{{m.group(1)}}.txt" if m else "partial.txt"
+    pathlib.Path(name).write_text("half done\\n", encoding="utf-8")
     time.sleep(30)
 raise SystemExit(1)
 """,
@@ -3797,15 +3799,27 @@ kind = "dsh-host"
         conn = connect_bus("dshproj")
         self.wait_for(lambda: conn.execute("SELECT status FROM attempts WHERE attempt_id=?", (d5["attempt_id"],)).fetchone()["status"] == "running")
         conn.close()
-        rs = reap_project(proj, now=int(time.time()) + 10)
+        from unittest import mock
+
+        with mock.patch("agentbus.reaper.spawn_dsh_wrapper_detached") as m_spawn:
+            rs = reap_project(proj, now=int(time.time()) + 10)
         self.assertEqual(rs["auto_retries"], 1)
-        # Cancel retry so test doesn't leave sleepers around.
+        self.assertEqual(m_spawn.call_count, 1)
+        # Cancel retry so the run is closed cleanly (no real retry wrapper was launched).
         self.run_cli("cancel", "--run", d5["run_id"], cwd=repo)
 
         # Mode E2: spawn timeout on DIRTY repo -> skips auto-retry and wakes planner immediately!
         self.dsh_mode_file.write_text("sleep_dirty", encoding="utf-8")
         d6 = json.loads(self.run_cli("dispatch", "--to", "dsh", "--mode", "spawn", "--from", "codex:td", "--lease", "1s", "--prompt-file", str(prompt), cwd=repo).stdout)
-        self.wait_for(lambda: (repo / "partial.txt").exists())
+        marker = repo / f"partial-{d6['attempt_id']}.txt"
+        conn = connect_bus("dshproj")
+        def e2_started() -> bool:
+            row = conn.execute(
+                "SELECT status, worker_pid FROM attempts WHERE attempt_id = ?", (d6["attempt_id"],)
+            ).fetchone()
+            return bool(marker.exists() and row is not None and row["status"] == "running" and row["worker_pid"])
+        self.wait_for(e2_started)
+        conn.close()
         rs2 = reap_project(proj, now=int(time.time()) + 10)
         self.assertEqual(rs2["auto_retries"], 0)
         self.wait_for(lambda: len(self.read_wakes()) >= 5, timeout=25)
