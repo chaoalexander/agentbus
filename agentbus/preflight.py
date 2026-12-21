@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -60,6 +61,7 @@ class DispatchPlan:
     spawn_command: list[str] | None = None
     agents_source: str = "builtin"
     host_session: str | None = None
+    host_session_match: dict[str, Any] | None = None
 
 
 def parse_caller(raw_caller: str | None) -> tuple[str, str]:
@@ -112,16 +114,31 @@ def _norm_cwd(raw: Any) -> str:
         return os.path.normpath(text)
 
 
+HOST_AUTO_MATCH_MAX_AGE_MS = 24 * 3600 * 1000
+
+
+def _fmt_updated_at(raw_ms: Any) -> str:
+    try:
+        ms = int(raw_ms)
+    except (TypeError, ValueError):
+        return "-"
+    if ms <= 0:
+        return "-"
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ms / 1000.0))
+
+
 def _session_candidate(item: dict[str, Any]) -> dict[str, Any]:
     projections = item.get("projections") if isinstance(item.get("projections"), dict) else {}
     values = projections.get("values") if isinstance(projections.get("values"), dict) else {}
+    raw_updated = item.get("updatedAt")
     return {
         "session_id": item.get("sessionId"),
         "cwd": item.get("cwd"),
         "title": values.get("title") if isinstance(values, dict) else None,
         "running": bool(item.get("running")),
         "blank": bool(item.get("blank")),
-        "updated_at": item.get("updatedAt"),
+        "updated_at": raw_updated,
+        "updated_at_local": _fmt_updated_at(raw_updated),
     }
 
 
@@ -275,6 +292,7 @@ def run_dispatch_preflight(
     eff_approval: str | None = None
     spawn_command: list[str] | None = None
     host_session: str | None = None
+    host_session_match: dict[str, Any] | None = None
 
     if dispatch_mode == "spawn":
         spec = agents_cfg.get(target)
@@ -407,13 +425,41 @@ def run_dispatch_preflight(
                 target_cwd = _norm_cwd(project.root_path)
                 matches = [it for it in items if _norm_cwd(it.get("cwd")) == target_cwd]
                 if len(matches) == 1:
-                    host_session = str(matches[0].get("sessionId") or "").strip()
+                    matched = _session_candidate(matches[0])
+                    host_session = str(matched.get("session_id") or "").strip()
                     if not host_session:
                         raise PreflightError(
                             "host_session_invalid",
                             "matched DSH session entry has no sessionId",
-                            details={"candidate": _session_candidate(matches[0])},
+                            details={"candidate": matched},
                         )
+                    try:
+                        updated_ms = int(matches[0].get("updatedAt") or 0)
+                    except (TypeError, ValueError):
+                        updated_ms = 0
+                    now_ms = int(time.time() * 1000)
+                    if updated_ms <= 0 or now_ms - updated_ms > HOST_AUTO_MATCH_MAX_AGE_MS:
+                        raise PreflightError(
+                            "host_session_ambiguous",
+                            (
+                                f"only matching DSH session is older than 24h: session={host_session} "
+                                f"title={matched.get('title') or '-'} updatedAt={matched.get('updated_at_local')}; "
+                                "refusing to auto-target a stale conversation — pass --session <SESSION_ID> explicitly "
+                                "(fail-closed)"
+                            ),
+                            fix_command=(
+                                f"agentbus dispatch --project {project.project_id} --to {target} --mode host "
+                                f"--session {host_session} --from {caller_agent}:{caller_session_id} "
+                                f"--prompt-file {prompt_file}"
+                            ),
+                            details={
+                                "cwd": str(project.root_path),
+                                "reason": "stale_over_24h",
+                                "max_age_hours": 24,
+                                "candidates": [matched],
+                            },
+                        )
+                    host_session_match = matched
                 else:
                     if matches:
                         candidates = [_session_candidate(it) for it in matches]
@@ -506,4 +552,5 @@ def run_dispatch_preflight(
         spawn_command=spawn_command,
         agents_source=agents_cfg.source,
         host_session=host_session,
+        host_session_match=host_session_match,
     )

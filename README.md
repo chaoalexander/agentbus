@@ -11,6 +11,14 @@ Minimal, project-isolated, zero-polling task bus for coordinating local coding a
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the one-page design, [USAGE-FOR-AGENTS.md](USAGE-FOR-AGENTS.md) for the agent contract, and [USAGE-FOR-HUMANS.md](USAGE-FOR-HUMANS.md) for the human commands.
 
+## Host mode security model (opt-in)
+
+- **Opt-in only, never default or the only path**: every agent defaults to `pull`; host delivery requires `--mode host` or `mode = "host"` in `agents.toml`. If the host/session lookup fails, dispatch degrades to pull; if injection fails, the run stays `running`, a notification fires, and the pasteable prompt is printed and saved.
+- **Reads local credentials at call time**: the loopback Host cookie is derived on demand from `~/.dsh/.credentials.yaml` (real payload recipe first, legacy guesses as fallback) and never printed. Cookie/secret material does not appear in `--dry-run` output, `cmd.json`, `why` event details, fallback prompt files, reaper logs, or tracebacks. The adapter's optional connection cache `~/.agentbus/dsh_host.json` is `0600` and can be deleted at any time.
+- **Loopback only**: only `127.0.0.1:<random port>` of the local DSH Desktop Host is contacted (port discovered at runtime via local `pgrep`/`lsof`); uses only `session/list` and `session/prompt`, never `session/search`.
+- **No outbound network**: nothing is sent off-machine; all discovery, credential derivation, and RPC stay local.
+- **Failures degrade**: app closed, no port, missing key, auth/API error, or no/multiple/stale (`updatedAt` > 24h) cwd match all fail closed or degrade to notification + pasteable text. Auto-match always prints the matched session's `title` + `updatedAt`; stale matches require an explicit `--session`.
+
 ## Quickstart
 
 ```bash

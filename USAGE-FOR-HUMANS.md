@@ -27,7 +27,7 @@ When no file (and no `$AGENTBUS_AGENTS_TOML`) exists, the built-in table matchin
 
 ### Opt-in host mode (`dispatch --to dsh --mode host`)
 
-- Without `--session`, agentbus matches the project cwd against `session/list`; **zero or multiple matches fail closed** (`host_session_not_found` / `host_session_ambiguous`) and list candidates. Pass `--session <SESSION_ID>` to choose explicitly.
+- Without `--session`, agentbus matches the project cwd against `session/list`, prints the matched session's `title` + `updatedAt`, and **fails closed** on zero matches (`host_session_not_found`) or multiple matches (`host_session_ambiguous`) with candidate lists. A single match older than 24h is also treated as `host_session_ambiguous` (`reason=stale_over_24h`) — never auto-target a stale conversation; pass `--session <SESSION_ID>` explicitly. An explicit `--session` always bypasses auto-match.
 - The attempt is created `running` and its token is embedded directly in the injected prompt, so the desktop worker never calls `claim` — it just runs and calls `done --token`.
 - `pull` remains the default; host is an accelerator for a live desktop session.
 

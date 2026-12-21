@@ -2041,19 +2041,21 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
         prompt.write_text("Implement host delivery\n", encoding="utf-8")
         repo_cwd = str(repo.resolve())
 
-        def item(sid: str, cwd: str, title: str | None = None, updated: int = 1) -> dict:
+        fresh_ms = int(time.time() * 1000)
+
+        def item(sid: str, cwd: str, title: str | None = None, updated: int | None = None) -> dict:
             projections = {"values": {"title": title}} if title else {}
             return {
                 "sessionId": sid,
                 "cwd": cwd,
-                "updatedAt": updated,
+                "updatedAt": fresh_ms if updated is None else updated,
                 "running": False,
                 "blank": False,
                 "projections": projections,
             }
 
         ok_list = dsh_host.SendResult(
-            True, "ok", "ok", diagnostics={"port": 12345, "items": [item("s-one", repo_cwd, "Host target")]}
+            True, "ok", "ok", diagnostics={"port": 12345, "items": [item("s-one", repo_cwd, "Host target", fresh_ms - 60_000)]}
         )
 
         # dry-run without --session resolves uniquely by cwd and never sends or creates a run.
@@ -2068,9 +2070,48 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
         dj = json.loads(dry.stdout)
         self.assertEqual(dj["dispatch_mode"], "host")
         self.assertEqual(dj["host_session_id"], "s-one")
+        self.assertEqual(dj["host_session_match"]["title"], "Host target")
+        self.assertNotEqual(dj["host_session_match"]["updated_at_local"], "-")
+        self.assertIn("title=Host target", dry.stderr)
+        self.assertIn("updatedAt=", dry.stderr)
         self.assertNotIn("spawn_command", dj)
         self.assertTrue(m_list.called)
         self.assertEqual(json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)["runs"], [])
+
+        # unique cwd match older than 24h -> treated as ambiguous; requires explicit --session.
+        stale_list = dsh_host.SendResult(
+            True,
+            "ok",
+            diagnostics={
+                "port": 1,
+                "items": [item("s-old", repo_cwd, "Old conversation", fresh_ms - 25 * 3600 * 1000)],
+            },
+        )
+        with mock.patch.object(dsh_host, "list_sessions", return_value=stale_list):
+            stale = self.invoke_main(
+                "dispatch", "--to", "dsh", "--mode", "host", "--from", "codex:th",
+                "--prompt-file", str(prompt), cwd=repo,
+            )
+        self.assertEqual(stale.returncode, 2)
+        serr = json.loads(stale.stderr)
+        self.assertEqual(serr["error_code"], "host_session_ambiguous")
+        self.assertIn("older than 24h", serr["message"])
+        self.assertEqual(serr["details"]["reason"], "stale_over_24h")
+        self.assertEqual(serr["details"]["candidates"][0]["title"], "Old conversation")
+        self.assertNotEqual(serr["details"]["candidates"][0]["updated_at_local"], "-")
+        self.assertIn("--session", serr["fix_command"])
+        # explicit --session bypasses auto-match (stale or not) and never calls session/list.
+        with mock.patch.object(
+            dsh_host, "list_sessions", side_effect=AssertionError("explicit --session must not list")
+        ), mock.patch.object(
+            dsh_host, "send_prompt", side_effect=AssertionError("dry-run must not send")
+        ):
+            explicit_stale = self.invoke_main(
+                "dispatch", "--to", "dsh", "--mode", "host", "--session", "s-old", "--from", "codex:th",
+                "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+            )
+        self.assertEqual(explicit_stale.returncode, 0, explicit_stale.stderr)
+        self.assertEqual(json.loads(explicit_stale.stdout)["host_session_id"], "s-old")
 
         # zero matches -> fail closed and list available candidates.
         zero_list = dsh_host.SendResult(
@@ -2088,9 +2129,14 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
         self.assertIn("--session", zerr["fix_command"])
         self.assertEqual(json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)["runs"], [])
 
-        # multiple matches -> fail closed and list matching candidates.
+        # multiple matches -> fail closed and list matching candidates (title + updatedAt).
         amb_list = dsh_host.SendResult(
-            True, "ok", diagnostics={"port": 1, "items": [item("s-a", repo_cwd, "A", 2), item("s-b", repo_cwd, "B", 1)]}
+            True,
+            "ok",
+            diagnostics={
+                "port": 1,
+                "items": [item("s-a", repo_cwd, "A", fresh_ms - 2000), item("s-b", repo_cwd, "B", fresh_ms - 1000)],
+            },
         )
         with mock.patch.object(dsh_host, "list_sessions", return_value=amb_list):
             amb = self.invoke_main(
@@ -2101,6 +2147,8 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
         aerr = json.loads(amb.stderr)
         self.assertEqual(aerr["error_code"], "host_session_ambiguous")
         self.assertEqual([c["session_id"] for c in aerr["details"]["candidates"]], ["s-a", "s-b"])
+        self.assertEqual([c["title"] for c in aerr["details"]["candidates"]], ["A", "B"])
+        self.assertTrue(all(c["updated_at_local"] != "-" for c in aerr["details"]["candidates"]))
         self.assertEqual(json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)["runs"], [])
 
         # host unreachable during lookup (no --session) -> degrade to pull (queued, manual claim).
@@ -2262,6 +2310,126 @@ kind = "dsh-host"
         dg2 = json.loads(deg2.stdout)
         self.assertEqual((dg2["requested_mode"], dg2["dispatch_mode"]), ("host", "pull"))
         self.assertIn("host send adapter", dg2["degraded"])
+
+    def test_credential_audit_cookie_and_secret_never_leak(self) -> None:
+        from unittest import mock
+        from agentbus.adapters import dsh_host
+
+        sentinel_cookie_name = "dsh-auth-SENTINELCOOKIENAME"
+        sentinel_cookie_value = "v1.SENTINELCOOKIEPAYLOAD.SENTINELSIGNATURE"
+        sentinel_secret = b"\x99" * 32
+        fake_conn = dsh_host.Conn(
+            port=59999, cookie=(sentinel_cookie_name, sentinel_cookie_value), payload_idx=0, secret_idx=0
+        )
+        self.assertNotIn(sentinel_cookie_name, repr(fake_conn))
+        self.assertNotIn(sentinel_cookie_value, repr(fake_conn))
+
+        # connect() probe logs and HostError must not contain cookie material.
+        logs: list[str] = []
+        err_text = ""
+        with mock.patch.object(dsh_host, "host_pids", return_value=[1]), mock.patch.object(
+            dsh_host, "listen_ports", return_value=[59999]
+        ), mock.patch.object(
+            dsh_host, "load_secret_candidates", return_value=[sentinel_secret]
+        ), mock.patch.object(dsh_host, "rpc", return_value=(401, "unauthorized")):
+            try:
+                dsh_host.connect(force=True, log=logs.append)
+            except dsh_host.HostError as exc:
+                err_text = str(exc)
+        blob = "\n".join(logs) + "\n" + err_text
+        self.assertNotIn("v1.", blob)
+        self.assertNotIn("dsh-auth", blob)
+        self.assertNotIn(sentinel_secret.hex(), blob)
+
+        repo = _init_git_repo(self.root / "audit")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        prompt = self.root / "audit.md"
+        prompt.write_text("Read-only audit task\n", encoding="utf-8")
+        collected: list[str] = []
+
+        dry = self.invoke_main(
+            "dispatch", "--to", "dsh", "--mode", "host", "--session", "s-audit",
+            "--from", "codex:ta", "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        collected += [dry.stdout, dry.stderr]
+
+        def success_rpc(port, method, args, cookie, timeout=None):
+            return 200, {
+                "type": "server-response",
+                "rpcId": "r",
+                "result": {"ok": True, "value": {"accepted": True}},
+            }
+
+        with mock.patch.object(dsh_host, "connect", return_value=fake_conn), mock.patch.object(
+            dsh_host, "rpc", side_effect=success_rpc
+        ):
+            disp = self.invoke_main(
+                "dispatch", "--to", "dsh", "--mode", "host", "--session", "s-audit",
+                "--from", "codex:ta", "--prompt-file", str(prompt), cwd=repo,
+            )
+        self.assertEqual(disp.returncode, 0, disp.stderr)
+        dj = json.loads(disp.stdout)
+        self.assertEqual(dj["host_delivery"], "sent")
+        collected += [disp.stdout, disp.stderr]
+
+        def fail_rpc(port, method, args, cookie, timeout=None):
+            return 200, {
+                "type": "server-response",
+                "rpcId": "r",
+                "result": {"ok": False, "error": {"code": "gateway/internal", "message": "boom"}},
+            }
+
+        with mock.patch.object(dsh_host, "connect", return_value=fake_conn), mock.patch.object(
+            dsh_host, "rpc", side_effect=fail_rpc
+        ):
+            disp_fb = self.invoke_main(
+                "dispatch", "--to", "dsh", "--mode", "host", "--session", "s-sentinel",
+                "--from", "codex:ta", "--prompt-file", str(prompt), cwd=repo,
+            )
+        self.assertEqual(disp_fb.returncode, 0, disp_fb.stderr)
+        fbj = json.loads(disp_fb.stdout)
+        self.assertEqual(fbj["host_delivery"], "fallback")
+        collected += [disp_fb.stdout, disp_fb.stderr]
+        fb_path = Path(fbj["fallback_prompt_path"])
+        self.assertTrue(fb_path.is_file())
+        collected.append(fb_path.read_text(encoding="utf-8"))
+
+        for rid in (dj["run_id"], fbj["run_id"]):
+            wj = self.run_cli("why", rid, "--json", cwd=repo)
+            self.assertEqual(wj.returncode, 0, wj.stderr)
+            collected += [wj.stdout, wj.stderr]
+            wt = self.run_cli("why", rid, cwd=repo)
+            collected += [wt.stdout, wt.stderr]
+        for path in (self.home / "projects" / "audit").rglob("*"):
+            if path.is_file() and path.suffix not in (".sqlite", ".sqlite-wal", ".sqlite-shm"):
+                try:
+                    collected.append(path.read_text(encoding="utf-8", errors="replace"))
+                except OSError:
+                    pass
+        conn = connect_bus("audit")
+        for table, cols in (
+            ("runs", "caller_cwd, target_agent, target_profile, prompt_path, last_wake_warning, last_wake_info"),
+            ("attempts", "summary, failure_class, evidence_path, cmd_path, stdout_path, stderr_path, verify_log_path"),
+            ("events", "actor, kind, data_json"),
+            ("outbox", "target_agent, target_session_id, payload_json, last_error"),
+        ):
+            for row in conn.execute(f"SELECT {cols} FROM {table}").fetchall():
+                collected.append(" ".join("" if v is None else str(v) for v in row))
+        conn.close()
+        everything = "\n".join(collected)
+        for needle in (sentinel_cookie_name, sentinel_cookie_value, sentinel_secret.hex(), "SENTINELCOOKIE"):
+            self.assertNotIn(needle, everything)
+
+        # SendResult / diagnostics never expose the cookie either.
+        with mock.patch.object(dsh_host, "connect", return_value=fake_conn), mock.patch.object(
+            dsh_host, "rpc", side_effect=fail_rpc
+        ):
+            res = dsh_host.send_prompt("s-audit", "hi")
+        self.assertFalse(res.ok)
+        for needle in (sentinel_cookie_name, sentinel_cookie_value):
+            self.assertNotIn(needle, res.to_json())
+            self.assertNotIn(needle, json.dumps(res.diagnostics, default=str))
 
     def test_spawn_preflight_agent_preset_one_way_gate(self) -> None:
         import shutil as _shutil

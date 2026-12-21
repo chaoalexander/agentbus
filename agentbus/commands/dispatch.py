@@ -21,6 +21,15 @@ from ..store import connect_bus, make_attempt_token, next_run_id
 from ..wake import drain_outbox_for_project
 
 
+def _host_match_notice(match: dict[str, Any] | None) -> str | None:
+    if not match:
+        return None
+    return (
+        f"[agentbus] auto-matched DSH session {match.get('session_id')} "
+        f"title={match.get('title') or '-'} updatedAt={match.get('updated_at_local')}"
+    )
+
+
 def _cmd_dispatch(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
     proj = resolve_project(cwd, args.project)
@@ -72,6 +81,11 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         elif mode == "host":
             dry["host_adapter"] = "dsh-host"
             dry["host_session_id"] = plan.host_session
+            if plan.host_session_match:
+                dry["host_session_match"] = plan.host_session_match
+                notice = _host_match_notice(plan.host_session_match)
+                if notice:
+                    print(notice, file=sys.stderr)
             dry["host_request"] = {
                 "endpoint": "POST /api/session/prompt",
                 "session_id": plan.host_session,
@@ -302,6 +316,10 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         spawn_wrapper_pid = spawn_dsh_wrapper_detached(proj.project_id, attempt_id)
     elif mode == "host":
         assert host_session is not None
+        if plan.host_session_match:
+            notice = _host_match_notice(plan.host_session_match)
+            if notice:
+                print(notice, file=sys.stderr)
         full_prompt = build_dsh_prompt(
             original_prompt=plan.prompt_text,
             project_id=proj.project_id,
@@ -359,6 +377,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "host_delivery": host_delivery,
             "fallback_prompt_path": str(fallback_path),
         }
+        if plan.host_session_match:
+            host_out["host_session_match"] = plan.host_session_match
         if host_delivery == "fallback":
             host_out["host_failure_kind"] = err_kind
             notify(
