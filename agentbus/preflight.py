@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .adapters import dsh_host
+from .adapters import dsh_exec, dsh_host
 from .adapters.codex import resolve_codex_bin
 from .adapters.dsh import build_dsh_argv, resolve_dsh_bin, verify_dsh_profile
 from .agents import AgentsConfig, AgentsConfigError, load_agents_config
@@ -19,6 +19,7 @@ from .config import (
     split_dsh_model,
 )
 from .dsh_sessions import find_agent_preset_event
+from .gitinfo import resolve_git_location
 from .registry import ProjectRecord
 
 SUPPORTED_CALLERS = ("codex",)
@@ -50,11 +51,14 @@ class DispatchPlan:
     degraded: str | None
     warnings: tuple[str, ...]
     target_profile: str | None
+    spawn_transport: str | None
+    spawn_transport_reason: str | None
     target_model: str | None
     target_reasoning_effort: str | None
     caller_agent: str
     caller_session_id: str
     caller_cwd: str
+    work_dir: str
     prompt_text: str
     dsh_session_id: str | None
     permission_mode: str | None
@@ -183,6 +187,7 @@ def run_dispatch_preflight(
     match_host_cwd: bool = False,
     check_live_codex: bool = True,
     reasoning_effort: str | None = None,
+    work_dir: str | Path | None = None,
 ) -> DispatchPlan:
     agents_cfg = _load_agents_or_raise()
     target = target_agent.strip().lower()
@@ -214,6 +219,37 @@ def run_dispatch_preflight(
             "prompt_file_empty",
             f"prompt file is empty: {prompt_file}",
         )
+
+    work_dir_arg_given = work_dir is not None
+    if work_dir is not None:
+        raw_work = str(work_dir).strip()
+        if not raw_work:
+            raise PreflightError(
+                "cwd_not_found",
+                "--cwd cannot be empty",
+                fix_command="pass an existing directory with --cwd DIR, or omit --cwd for the project root",
+            )
+        cand = Path(raw_work).expanduser()
+        if not cand.is_absolute():
+            cand = cwd / cand
+        try:
+            resolved_work_dir = cand.resolve(strict=True)
+        except OSError as exc:
+            raise PreflightError(
+                "cwd_not_found",
+                f"--cwd does not exist: {cand}",
+                fix_command="pass an existing directory with --cwd DIR, or omit --cwd for the project root",
+                details={"cwd": str(cand)},
+            ) from exc
+        if not resolved_work_dir.is_dir():
+            raise PreflightError(
+                "cwd_not_directory",
+                f"--cwd is not a directory: {resolved_work_dir}",
+                fix_command="pass a directory with --cwd DIR, or omit --cwd for the project root",
+                details={"cwd": str(resolved_work_dir)},
+            )
+    else:
+        resolved_work_dir = project.root_path.resolve()
 
     try:
         lease_s = parse_duration(lease_raw) if lease_raw else int(project.config["lease_s"])
@@ -320,6 +356,8 @@ def run_dispatch_preflight(
         return f"{provider}/{model_id}", effort
 
     target_profile: str | None = None
+    spawn_transport: str | None = None
+    spawn_transport_reason: str | None = None
     target_model: str | None = None
     target_reasoning_effort: str | None = None
     resolved_dsh: str | None = None
@@ -350,23 +388,6 @@ def run_dispatch_preflight(
                 fix_command=f"use --profile {pinned} (or omit --profile)",
                 details={"allowed_profiles": allowed},
             )
-        resolved_dsh, dsh_notes = resolve_dsh_bin(
-            project.config.get("dsh_bin"), spec.spawn, base_dir=agents_cfg.base_dir
-        )
-        if resolved_dsh is None:
-            raise PreflightError(
-                "dsh_bin_missing",
-                "dsh CLI binary was not found",
-                fix_command="set AGENTBUS_DSH_BIN=/path/to/dsh or declare [agents.dsh.spawn] in agents.toml",
-                details={"checked": dsh_notes},
-            )
-        ok, detail = verify_dsh_profile(resolved_dsh, chosen_profile)
-        if not ok:
-            raise PreflightError(
-                "dsh_profile_invalid",
-                detail,
-                fix_command=f"verify `{resolved_dsh} --profile {chosen_profile} --help`",
-            )
         target_profile = chosen_profile
         eff_perm = permission_mode or str(project.config.get("dsh_permission_mode", "workspace-write"))
         eff_approval = approval_policy or str(project.config.get("dsh_approval_policy", "ask"))
@@ -375,20 +396,61 @@ def run_dispatch_preflight(
                 "invalid_approval_policy",
                 f"invalid --approval-policy {eff_approval!r}; choices: ask, never",
             )
-        try:
-            spawn_command, _add_dirs = build_dsh_argv(
-                adapter=spec.spawn,
-                dsh_bin=resolved_dsh,
-                profile=chosen_profile,
+        transport_info = dsh_exec.choose_spawn_transport(
+            target_reasoning_effort, project.config.get("dshx_bin")
+        )
+        spawn_transport = transport_info["transport"]
+        spawn_transport_reason = transport_info["reason"]
+        if spawn_transport == "dshx":
+            dshx_bin = transport_info["dshx"].get("bin")
+            if not isinstance(dshx_bin, str) or not dshx_bin:
+                raise PreflightError("dshx_bin_missing", "dshx CLI binary was not found")
+            provider, model_id = split_dsh_model(target_model)
+            resolved_dsh = dshx_bin
+            spawn_command = dsh_exec.build_dshx_argv(
+                dshx_bin=dshx_bin,
+                work_dir=str(resolved_work_dir),
+                provider=provider,
+                model_id=model_id,
+                reasoning_effort=target_reasoning_effort,
                 permission_mode=eff_perm,
                 approval_policy=eff_approval,
-                project_root=project.root_path,
-                git_common_dir=project.git_common_dir,
                 dsh_session_id=dsh_session_id,
-                state_dir=project_dir(project.project_id),
             )
-        except (AgentsConfigError, ValueError) as exc:
-            raise PreflightError("spawn_adapter_invalid", str(exc)) from exc
+        else:
+            resolved_dsh, dsh_notes = resolve_dsh_bin(
+                project.config.get("dsh_bin"), spec.spawn, base_dir=agents_cfg.base_dir
+            )
+            if resolved_dsh is None:
+                raise PreflightError(
+                    "dsh_bin_missing",
+                    "dsh CLI binary was not found",
+                    fix_command="set AGENTBUS_DSH_BIN=/path/to/dsh or declare [agents.dsh.spawn] in agents.toml",
+                    details={"checked": dsh_notes},
+                )
+            ok, detail = verify_dsh_profile(resolved_dsh, chosen_profile)
+            if not ok:
+                raise PreflightError(
+                    "dsh_profile_invalid",
+                    detail,
+                    fix_command=f"verify `{resolved_dsh} --profile {chosen_profile} --help`",
+                )
+            work_git = resolve_git_location(resolved_work_dir)
+            work_git_common = work_git.git_common_dir if work_git is not None else resolved_work_dir
+            try:
+                spawn_command, _add_dirs = build_dsh_argv(
+                    adapter=spec.spawn,
+                    dsh_bin=resolved_dsh,
+                    profile=chosen_profile,
+                    permission_mode=eff_perm,
+                    approval_policy=eff_approval,
+                    project_root=resolved_work_dir,
+                    git_common_dir=work_git_common,
+                    dsh_session_id=dsh_session_id,
+                    state_dir=project_dir(project.project_id),
+                )
+            except (AgentsConfigError, ValueError) as exc:
+                raise PreflightError("spawn_adapter_invalid", str(exc)) from exc
         # One-way session ownership gate: once a DSH session has been messaged
         # from GUI/Host it records agent-preset/selected and the headless
         # one-shot runner permanently refuses it. Detect this before spawning
@@ -434,6 +496,18 @@ def run_dispatch_preflight(
                 )
         target_model, target_reasoning_effort = _dsh_model_selection()
         host_session = (dsh_session_id or "").strip() or None
+        if host_session is not None and work_dir_arg_given:
+            raise PreflightError(
+                "host_cwd_unsupported",
+                "--cwd cannot change the working directory of an existing host --session; "
+                "drop --cwd or omit --session/--match-cwd",
+                fix_command=(
+                    f"agentbus dispatch --project {project.project_id} --to {target} --mode host "
+                    f"--session {host_session} --from {caller_agent}:{caller_session_id} "
+                    f"--prompt-file {prompt_file} (without --cwd), or omit --session to create a "
+                    f"dedicated session at {resolved_work_dir}"
+                ),
+            )
         if host_session is None and not match_host_cwd:
             # Default host mode: create a dedicated desktop session at dispatch time
             # (title = run_id). cwd matching is opt-in via --match-cwd.
@@ -451,7 +525,7 @@ def run_dispatch_preflight(
                 items = [
                     it for it in (listed.diagnostics.get("items") or []) if isinstance(it, dict)
                 ]
-                target_cwd = _norm_cwd(project.root_path)
+                target_cwd = _norm_cwd(resolved_work_dir)
                 matches = [it for it in items if _norm_cwd(it.get("cwd")) == target_cwd]
                 if len(matches) == 1:
                     matched = _session_candidate(matches[0])
@@ -482,7 +556,7 @@ def run_dispatch_preflight(
                                 f"--prompt-file {prompt_file}"
                             ),
                             details={
-                                "cwd": str(project.root_path),
+                                "cwd": str(resolved_work_dir),
                                 "reason": "stale_over_24h",
                                 "max_age_hours": 24,
                                 "candidates": [matched],
@@ -495,7 +569,7 @@ def run_dispatch_preflight(
                         raise PreflightError(
                             "host_session_ambiguous",
                             (
-                                f"{len(matches)} DSH desktop sessions match cwd {project.root_path}; "
+                                f"{len(matches)} DSH desktop sessions match cwd {resolved_work_dir}; "
                                 "pass --session <SESSION_ID> explicitly (fail-closed)"
                             ),
                             fix_command=(
@@ -503,7 +577,7 @@ def run_dispatch_preflight(
                                 f"--session <SESSION_ID> --from {caller_agent}:{caller_session_id} "
                                 f"--prompt-file {prompt_file}"
                             ),
-                            details={"cwd": str(project.root_path), "candidates": candidates},
+                            details={"cwd": str(resolved_work_dir), "candidates": candidates},
                         )
                     recent = sorted(
                         items,
@@ -514,7 +588,7 @@ def run_dispatch_preflight(
                     raise PreflightError(
                         "host_session_not_found",
                         (
-                            f"no DSH desktop session matches cwd {project.root_path}; pass --session <SESSION_ID> "
+                            f"no DSH desktop session matches cwd {resolved_work_dir}; pass --session <SESSION_ID> "
                             "or use --mode pull (fail-closed)"
                         ),
                         fix_command=(
@@ -523,7 +597,7 @@ def run_dispatch_preflight(
                             f"--prompt-file {prompt_file}"
                         ),
                         details={
-                            "cwd": str(project.root_path),
+                            "cwd": str(resolved_work_dir),
                             "total_sessions": len(items),
                             "candidates": candidates,
                         },
@@ -542,6 +616,7 @@ def run_dispatch_preflight(
                 for name, val in (
                     ("--model", model),
                     ("--reasoning-effort", reasoning_effort),
+                    ("--cwd", work_dir),
                     ("--permission-mode", permission_mode),
                     ("--approval-policy", approval_policy),
                 )
@@ -564,11 +639,14 @@ def run_dispatch_preflight(
         degraded=degraded,
         warnings=tuple(warnings),
         target_profile=target_profile,
+        spawn_transport=spawn_transport,
+        spawn_transport_reason=spawn_transport_reason,
         target_model=target_model,
         target_reasoning_effort=target_reasoning_effort,
         caller_agent=caller_agent,
         caller_session_id=caller_session_id,
         caller_cwd=str(cwd.resolve()),
+        work_dir=str(resolved_work_dir),
         prompt_text=prompt_text,
         dsh_session_id=dsh_session_id,
         permission_mode=eff_perm,

@@ -15,14 +15,16 @@ from ..config import (
     ensure_private_dir,
     project_dir,
     project_logs_dir,
+    run_work_dir,
     split_dsh_model,
     write_private_file,
 )
 from ..dsh_sessions import find_agent_preset_event
 from ..events import TERMINAL_ATTEMPT_STATES, log_event
-from ..gitinfo import snapshot_git
+from ..gitinfo import resolve_git_location, snapshot_git
 from ..runtime import resolve_binary
 from ..store import connect_bus, enqueue_wake_in_tx
+from . import dsh_exec
 
 # Only exact, structured JSON reason.error.code matches are classified specifically.
 # Everything else (including free-form error messages or stderr noise) stays "unknown"
@@ -329,26 +331,12 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
                     failure_class="session_preset_locked",
                 )
 
-        try:
-            agents_cfg = load_agents_config()
-        except AgentsConfigError as exc:
-            return _fail_spawn(f"agents config invalid at spawn time: {exc}", "agents_config_invalid")
-        agent_spec = agents_cfg.get(run_row["target_agent"])
-        spawn_adapter = agent_spec.spawn if agent_spec is not None else None
-        if spawn_adapter is None:
+        work_dir = run_work_dir(proj.root_path, run_row)
+        if not work_dir.is_dir():
             return _fail_spawn(
-                f"no spawn adapter configured for agent '{run_row['target_agent']}' at spawn time "
-                f"(agents.toml: {agents_cfg.source})",
-                "spawn_adapter_missing",
+                f"task working directory does not exist: {work_dir}",
+                "spawn_work_dir_missing",
             )
-        dsh_bin, notes = resolve_dsh_bin(proj.config.get("dsh_bin"), spawn_adapter, base_dir=agents_cfg.base_dir)
-        if dsh_bin is None:
-            return _fail_spawn(
-                f"dsh binary not found at spawn time ({'; '.join(notes)})",
-                "dsh_bin_missing",
-            )
-
-        work_dir = proj.root_path
         logs_dir = ensure_private_dir(project_logs_dir(project_id))
         cmd_path = logs_dir / f"{attempt_id}.cmd.json"
         stdout_path = logs_dir / f"{attempt_id}.stdout.jsonl"
@@ -367,33 +355,81 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
             (run_row["target_reasoning_effort"] if "target_reasoning_effort" in run_row.keys() else None)
             or DEFAULT_DSH_REASONING_EFFORT
         )
-        model_patch = logs_dir / f"{attempt_id}.model.yml"
-        write_private_file(
-            model_patch,
-            "# agentbus per-attempt model override (generated; do not edit)\n"
-            "- id: agent-default-model\n"
-            "  config:\n"
-            f"    provider: {json.dumps(model_provider)}\n"
-            f"    model: {json.dumps(model_id)}\n"
-            f"    reasoningEffort: {json.dumps(str(model_effort))}\n"
-            "- id: credentials\n"
-            "  disabled: false\n",
-        )
+
         try:
-            cmd, add_dirs = build_dsh_argv(
-                adapter=spawn_adapter,
-                dsh_bin=dsh_bin,
-                profile=profile,
+            agents_cfg = load_agents_config()
+        except AgentsConfigError as exc:
+            return _fail_spawn(f"agents config invalid at spawn time: {exc}", "agents_config_invalid")
+        agent_spec = agents_cfg.get(run_row["target_agent"])
+        spawn_adapter = agent_spec.spawn if agent_spec is not None else None
+        if spawn_adapter is None:
+            return _fail_spawn(
+                f"no spawn adapter configured for agent '{run_row['target_agent']}' at spawn time "
+                f"(agents.toml: {agents_cfg.source})",
+                "spawn_adapter_missing",
+            )
+
+        # Prefer dsh-exec (session appears live in the desktop sidebar); fall
+        # back to the configured headless adapter when dshx/bridge is absent
+        # or the CLI cannot express the requested effort.
+        transport_info = dsh_exec.choose_spawn_transport(
+            str(model_effort), proj.config.get("dshx_bin")
+        )
+        spawn_transport = transport_info["transport"]
+        model_patch: Path | None = None
+        if spawn_transport == "dshx":
+            dshx_bin = transport_info["dshx"].get("bin")
+            if not isinstance(dshx_bin, str) or not dshx_bin:
+                return _fail_spawn("dshx CLI binary was not found at spawn time", "dshx_bin_missing")
+            cmd = dsh_exec.build_dshx_argv(
+                dshx_bin=dshx_bin,
+                work_dir=str(work_dir),
+                provider=model_provider,
+                model_id=model_id,
+                reasoning_effort=str(model_effort),
                 permission_mode=perm_mode,
                 approval_policy=approval_policy,
-                project_root=proj.root_path,
-                git_common_dir=proj.git_common_dir,
                 dsh_session_id=run_row["dsh_session_id"],
-                state_dir=project_dir(project_id),
-                model_patch=model_patch,
             )
-        except (AgentsConfigError, ValueError) as exc:
-            return _fail_spawn(f"failed to render spawn adapter command: {exc}", "spawn_adapter_invalid")
+            add_dirs: list[str] = []
+        else:
+            dsh_bin, notes = resolve_dsh_bin(
+                proj.config.get("dsh_bin"), spawn_adapter, base_dir=agents_cfg.base_dir
+            )
+            if dsh_bin is None:
+                return _fail_spawn(
+                    f"dsh binary not found at spawn time ({'; '.join(notes)})",
+                    "dsh_bin_missing",
+                )
+            model_patch = logs_dir / f"{attempt_id}.model.yml"
+            write_private_file(
+                model_patch,
+                "# agentbus per-attempt model override (generated; do not edit)\n"
+                "- id: agent-default-model\n"
+                "  config:\n"
+                f"    provider: {json.dumps(model_provider)}\n"
+                f"    model: {json.dumps(model_id)}\n"
+                f"    reasoningEffort: {json.dumps(str(model_effort))}\n"
+                "- id: credentials\n"
+                "  disabled: false\n",
+            )
+            work_git = resolve_git_location(work_dir)
+            work_git_common = work_git.git_common_dir if work_git is not None else work_dir
+            try:
+                cmd, add_dirs = build_dsh_argv(
+                    adapter=spawn_adapter,
+                    dsh_bin=dsh_bin,
+                    profile=profile,
+                    permission_mode=perm_mode,
+                    approval_policy=approval_policy,
+                    project_root=work_dir,
+                    git_common_dir=work_git_common,
+                    dsh_session_id=run_row["dsh_session_id"],
+                    state_dir=project_dir(project_id),
+                    model_patch=model_patch,
+                )
+            except (AgentsConfigError, ValueError) as exc:
+                return _fail_spawn(f"failed to render spawn adapter command: {exc}", "spawn_adapter_invalid")
 
         start_snap = snapshot_git(work_dir)
         original_prompt = Path(run_row["prompt_path"]).read_text(encoding="utf-8")
@@ -412,6 +448,7 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
             "project_id": project_id,
             "cwd": str(work_dir),
             "cmd": cmd,
+            "spawn_transport": spawn_transport,
             "profile": profile,
             "permission_mode": perm_mode,
             "approval_policy": approval_policy,
@@ -419,7 +456,7 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
             "model_provider": model_provider,
             "model_id": model_id,
             "reasoning_effort": str(model_effort),
-            "model_patch": str(model_patch),
+            "model_patch": str(model_patch) if model_patch is not None else None,
             "add_dirs": add_dirs,
             "started_at": now,
             "start_head_sha": start_snap.head_sha,
@@ -461,7 +498,10 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
         if cur.rowcount != 1:
             conn.execute("ROLLBACK")
             return 0
-        conn.execute("UPDATE runs SET state = 'running', updated_at = ? WHERE run_id = ?", (now, run_row["run_id"]))
+        conn.execute(
+            "UPDATE runs SET state = 'running', spawn_transport = ?, updated_at = ? WHERE run_id = ?",
+            (spawn_transport, now, run_row["run_id"]),
+        )
         log_event(
             conn,
             kind="attempt_started",
@@ -472,6 +512,7 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
                 "attempt_no": attempt["attempt_no"],
                 "worker_agent": attempt["worker_agent"],
                 "via": "spawn",
+                "spawn_transport": spawn_transport,
                 "lease_until": lease_until,
                 "start_head_sha": start_snap.head_sha,
                 "start_dirty_count": start_snap.dirty_count,
@@ -541,7 +582,13 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
                         run_id=run_row["run_id"],
                         attempt_id=attempt_id,
                         actor="dsh",
-                        data={"worker_pid": proc.pid, "profile": profile, "permission_mode": perm_mode, "approval_policy": approval_policy},
+                        data={
+                            "worker_pid": proc.pid,
+                            "spawn_transport": spawn_transport,
+                            "profile": profile,
+                            "permission_mode": perm_mode,
+                            "approval_policy": approval_policy,
+                        },
                         ts=now,
                     )
                     assert proc.stdin is not None

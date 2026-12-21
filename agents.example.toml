@@ -9,8 +9,10 @@
 #     * An agent with no [agents.<id>.send] table cannot receive automatic wakes:
 #       terminal wakes degrade to a notification + pasteable text, flagged MANUAL_WAKE.
 #   - `mode` is per-agent and defaults to "pull" (manual claim inside that agent's window).
-#     "spawn" (fresh headless process) and "host" (inject into a live desktop session via the
-#     optional dsh-host send adapter) are opt-in.
+#     "spawn" launches a fresh DSH worker (preferring the dsh-exec `dshx` desktop bridge so the
+#     session appears live in the sidebar, transparently falling back to headless) and "host"
+#     injects into a live desktop session via the optional dsh-host send adapter; both are opt-in.
+#     Dispatch `--cwd DIR` selects the working directory (default: project root).
 #   - `dsh-host` is best-effort: random loopback port discovery, cookie derived at call time
 #     from ~/.dsh/.credentials.yaml (never printed), and any failure degrades to notification +
 #     pasteable prompt text. It is never the default or only delivery path.
@@ -36,8 +38,12 @@ probe_require = ["--thread", "--resume"]
 mode = "pull"
 
 # Optional `spawn` adapter: launch a headless worker process (prompt arrives on stdin).
+# At spawn time agentbus prefers `dshx` when the desktop dsh-exec bridge is online (discovered via
+# AGENTBUS_DSHX_BIN / project `dshx_bin` / PATH / desktop profile) and falls back to this headless
+# template when dshx or its bridge is unavailable, or the requested effort is outside its
+# off|low|medium|high|xhigh whitelist.
 # Placeholders: {profile} {permission_mode} {approval_policy} {project_root} {git_common_dir} {session_id}
-# kind "dsh-headless" also injects required --add-dir entries (project root, the project's
+# kind "dsh-headless" also injects required --add-dir entries (task working directory, the project's
 # state dir under ~/.agentbus/projects/<id>/, plus git common dir when outside the root) and
 # --session-id before the trailing "-" stdin sentinel when the template does not already include them.
 [agents.dsh.spawn]

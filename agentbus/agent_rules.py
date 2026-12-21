@@ -15,6 +15,7 @@ BLOCK = "\n".join(
         "- Dispatch: `agentbus dispatch --to <agent> --prompt-file task.md` (caller is auto-detected via `CODEX_THREAD_ID`; no explicit caller flag).",
         "- On `[ACTION_REQUIRED]`, finish by RUNNING one `next_action` command (`agentbus accept` / `reject` / `dispatch`); prose-only replies do not clear `WAITING_PLANNER`.",
         "- Worker: run the exact `agentbus done --token <TOKEN> ...` from the prompt/claim contract; never guess the active attempt.",
+        "- DSH options: `agentbus dsh-options --json` lists models/efforts and working directories; spawn prefers `dshx` then headless.",
         "- Never run `agentbus ls --watch` from an agent (it blocks your turn); humans only.",
         END_MARK,
     ]

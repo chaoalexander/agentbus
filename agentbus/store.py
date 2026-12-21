@@ -26,8 +26,10 @@ CREATE TABLE IF NOT EXISTS runs (
   caller_agent      TEXT NOT NULL,
   caller_session_id TEXT NOT NULL,
   caller_cwd        TEXT,
+  work_dir          TEXT,
   target_agent      TEXT NOT NULL,
   target_profile    TEXT,
+  spawn_transport   TEXT,
   target_model      TEXT,
   target_reasoning_effort TEXT,
   dsh_session_id    TEXT,
@@ -157,6 +159,10 @@ def _migrate_bus(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE runs ADD COLUMN last_wake_info TEXT")
         if "target_reasoning_effort" not in run_cols:
             conn.execute("ALTER TABLE runs ADD COLUMN target_reasoning_effort TEXT")
+        if "work_dir" not in run_cols:
+            conn.execute("ALTER TABLE runs ADD COLUMN work_dir TEXT")
+        if "spawn_transport" not in run_cols:
+            conn.execute("ALTER TABLE runs ADD COLUMN spawn_transport TEXT")
         att_cols = _table_columns(conn, "attempts")
         if "queued_until" not in att_cols:
             conn.execute("ALTER TABLE attempts ADD COLUMN queued_until INTEGER")

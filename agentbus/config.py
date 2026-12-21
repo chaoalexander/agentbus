@@ -13,7 +13,7 @@ DEFAULT_DSH_PROVIDER = "opencode-go"
 DEFAULT_DSH_MODEL_ID = "deepseek-v4.1-flash"
 DEFAULT_DSH_MODEL = f"{DEFAULT_DSH_PROVIDER}/{DEFAULT_DSH_MODEL_ID}"
 DEFAULT_DSH_REASONING_EFFORT = "high"
-REASONING_EFFORT_CHOICES = ("minimal", "low", "medium", "high", "xhigh", "max")
+REASONING_EFFORT_CHOICES = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 _MODEL_PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -31,6 +31,16 @@ def split_dsh_model(spec: str) -> tuple[str, str]:
         )
     return provider, model
 
+def run_work_dir(proj_root: Path, run_row) -> Path:
+    """Resolve a run's task working directory (falls back to the project root)."""
+    try:
+        raw = run_row["work_dir"]
+    except (KeyError, IndexError, TypeError):
+        raw = None
+    if raw:
+        return Path(str(raw))
+    return Path(proj_root)
+
 
 DEFAULT_PROJECT_CONFIG = {
     "dsh_profile": "headless",
@@ -46,6 +56,7 @@ DEFAULT_PROJECT_CONFIG = {
     "max_auto_retries": 1,
     "codex_bin": None,
     "dsh_bin": None,
+    "dshx_bin": None,
 }
 
 _DURATION_RE = re.compile(r"^\s*(\d+)\s*([smhSMH]?)\s*$")

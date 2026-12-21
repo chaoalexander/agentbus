@@ -3312,6 +3312,7 @@ kind = "dsh-host"
         self.assertEqual(text1.count(BEGIN_MARK), 1)
         self.assertEqual(text1.count(END_MARK), 1)
         self.assertIn("agentbus dispatch --to <agent> --prompt-file task.md", text1)
+        self.assertIn("agentbus dsh-options --json", text1)
         self.assertIn("Never run `agentbus ls --watch`", text1)
         self.assertNotIn("--from", text1)
 
@@ -4317,6 +4318,470 @@ kind = "dsh-host"
         self.assertIn("status=TIMEOUT", self.read_wakes()[-1]["message"])
         self.assertIn("skipped auto-retry because workspace changed", self.read_wakes()[-1]["message"])
 
+
+    def test_dsh_options_models_workspaces_and_defaults(self) -> None:
+        from unittest import mock
+        from agentbus.adapters import dsh_host
+
+        repo = _init_git_repo(self.root / "optproj")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+
+        workspaces_dir = self.dsh_home / "storages"
+        workspaces_dir.mkdir(parents=True, exist_ok=True)
+        other_ws = self.root / "other_ws"
+        other_ws.mkdir()
+        (workspaces_dir / "workspace.json").write_text(
+            json.dumps(
+                {
+                    "unit": {"name": "workspace", "version": 2},
+                    "global": {"workspaceIds": ["w-other", "w-repo"]},
+                    "tables": {
+                        "workspaces": {
+                            "w-repo": {
+                                "path": str(repo),
+                                "title": "optproj",
+                                "sessionIds": ["s1", "s2"],
+                                "updatedAt": "2026-12-21T00:00:00.000Z",
+                            },
+                            "w-other": {
+                                "path": str(other_ws),
+                                "title": "Other",
+                                "sessionIds": [],
+                                "updatedAt": "2026-12-20T00:00:00.000Z",
+                            },
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        catalog = dsh_host.SendResult(
+            True,
+            "ok",
+            "ok",
+            diagnostics={
+                "port": 1,
+                "value": {
+                    "default": {"provider": "opencode-go", "model": "deepseek-v4.1-flash"},
+                    "routableProviders": ["opencode-go", "qwen-server"],
+                    "groups": [
+                        {
+                            "id": "opencode-go",
+                            "name": "OpenCode Go",
+                            "models": [
+                                {
+                                    "id": "deepseek-v4.1-flash",
+                                    "name": "DeepSeek V4.1 Flash 1214",
+                                    "description": "default coding model",
+                                    "badge": {"text": "1214", "tone": "info"},
+                                    "reasoning": {
+                                        "efforts": [
+                                            {"id": "low", "name": "Low"},
+                                            {"id": "high", "name": "High", "description": "balanced"},
+                                            {"id": "max", "name": "Max"},
+                                        ],
+                                        "defaultEffort": "high",
+                                    },
+                                }
+                            ],
+                        },
+                        {
+                            "id": "qwen-server",
+                            "name": "qwen-server",
+                            "models": [
+                                {
+                                    "id": "qwen4-iq3xxs",
+                                    "name": "qwen4-iq3xxs",
+                                    "reasoning": {"efforts": [{"id": "xhigh", "name": "Xhigh"}]},
+                                }
+                            ],
+                        },
+                    ],
+                },
+            },
+        )
+        with mock.patch.object(dsh_host, "model_catalog", return_value=catalog) as m_cat:
+            res = self.invoke_main("dsh-options", "--json", cwd=repo)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(m_cat.call_count, 1)
+        data = json.loads(res.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["default_model"], "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(data["default_reasoning_effort"], "high")
+        self.assertIn("off", data["reasoning_effort_choices"])
+        self.assertIn("max", data["reasoning_effort_choices"])
+        self.assertEqual(data["default_cwd"], str(repo.resolve()))
+        self.assertEqual([m["id"] for m in data["models"]], ["opencode-go/deepseek-v4.1-flash", "qwen-server/qwen4-iq3xxs"])
+        flash = data["models"][0]
+        self.assertEqual(flash["efforts"], ["low", "high", "max"])
+        self.assertEqual(flash["reasoning_efforts"][1]["description"], "balanced")
+        self.assertEqual(flash["default_effort"], "high")
+        self.assertEqual(flash["badge"], {"text": "1214", "tone": "info"})
+        self.assertTrue(data["host_available"])
+        self.assertEqual(data["catalog_default"], {"provider": "opencode-go", "model": "deepseek-v4.1-flash"})
+        self.assertEqual(data["routable_providers"], ["opencode-go", "qwen-server"])
+        self.assertEqual(data["spawn_transport"], "dsh-headless")
+        self.assertEqual(data["workspaces"][0]["workspace_id"], "w-other")
+        self.assertEqual([w["title"] for w in data["workspaces"]], ["Other", "optproj"])
+        default_ws = [w for w in data["workspaces"] if w["workspace_id"] == "w-repo"][0]
+        self.assertTrue(default_ws["default"])
+        self.assertEqual(default_ws["session_count"], 2)
+        self.assertIn(str(other_ws), data["cwd_choices"])
+        self.assertEqual(data["cwd_choices"][0], str(repo.resolve()))
+
+        plain = self.invoke_main("dsh-options", cwd=repo)
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertIn("DSH default model: opencode-go/deepseek-v4.1-flash", plain.stdout)
+        self.assertIn("opencode-go/deepseek-v4.1-flash", plain.stdout)
+        self.assertIn("efforts=low,high,max", plain.stdout)
+        self.assertIn("working directories to choose with --cwd:", plain.stdout)
+
+        # Host unreachable: defaults still returned; models listed as unavailable.
+        down = dsh_host.SendResult(False, "not_running", "no process matching")
+        with mock.patch.object(dsh_host, "model_catalog", return_value=down):
+            res_down = self.invoke_main("dsh-options", "--json", cwd=repo)
+        self.assertEqual(res_down.returncode, 0, res_down.stderr)
+        dd = json.loads(res_down.stdout)
+        self.assertFalse(dd["host_available"])
+        self.assertEqual(dd["models"], [])
+        self.assertEqual(dd["default_model"], "opencode-go/deepseek-v4.1-flash")
+        self.assertIn("catalog_error", dd)
+        self.assertTrue(any("catalog unavailable" in w for w in dd["warnings"]))
+
+    def test_dshx_preferred_with_cwd_model_and_fallback(self) -> None:
+        import http.server
+        import threading
+
+        repo = _init_git_repo(self.root / "dshxproj")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        prompt = self.root / "dshx.md"
+        prompt.write_text("Implement dshx preference\n", encoding="utf-8")
+        sub = repo / "sub"
+        sub.mkdir()
+
+        token = "test-bridge-token-0123456789abcdef"
+        seen_auth: list[str] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                if self.path != "/dsh-exec/status.json":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                seen_auth.append(self.headers.get("Authorization", ""))
+                if self.headers.get("Authorization") != f"Bearer {token}":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                body = json.dumps({"ok": True, "plugin": "dsh-exec", "port": 1}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        storages = self.dsh_home / "storages"
+        storages.mkdir(parents=True, exist_ok=True)
+        bridge_path = storages / "dsh-exec.json"
+        bridge_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "plugin": "dsh-exec",
+                    "pid": __import__("os").getpid(),
+                    "port": port,
+                    "token": token,
+                    "base": f"http://127.0.0.1:{port}",
+                    "startedAt": "2026-12-21T00:00:00.000Z",
+                }
+            ),
+            encoding="utf-8",
+        )
+        bridge_path.chmod(0o600)
+
+        dshx_mode = self.root / "dshx_mode.txt"
+        dshx_mode.write_text("no_done", encoding="utf-8")
+        dshx_log = self.root / "dshx_calls.jsonl"
+        dshx_bin = self.dsh_home / "profiles" / "desktop" / "node_modules" / ".bin" / "dshx"
+        dshx_bin.parent.mkdir(parents=True, exist_ok=True)
+        _make_exec(
+            dshx_bin,
+            f"""
+import json, os, pathlib, sys
+args = sys.argv[1:]
+mode = pathlib.Path({str(dshx_mode)!r}).read_text().strip()
+task = sys.stdin.read()
+cwd = args[args.index("--cwd") + 1] if "--cwd" in args else os.getcwd()
+with open({str(dshx_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"args": args, "task": task, "proc_cwd": os.getcwd()}}) + "\\n")
+print(json.dumps({{"type": "session", "sessionId": "session-dshx-1", "cwd": cwd, "mode": "standard"}}))
+if mode == "no_done":
+    print(json.dumps({{"type": "final", "sessionId": "session-dshx-1", "runId": "run-x", "reason": {{"kind": "completed"}}, "text": "dshx ok without done"}}))
+    raise SystemExit(0)
+raise SystemExit(1)
+""",
+        )
+
+        try:
+            dry = self.run_cli(
+                "dispatch", "--to", "dsh", "--mode", "spawn", "--cwd", "sub",
+                "--from", "codex:tdx", "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+            )
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            dj = json.loads(dry.stdout)
+            self.assertEqual(dj["spawn_transport"], "dshx")
+            self.assertEqual(dj["spawn_transport_reason"], "preferred")
+            self.assertEqual(dj["cwd"], str(sub.resolve()))
+            self.assertEqual(dj["target_model"], "opencode-go/deepseek-v4.1-flash")
+            self.assertEqual(dj["target_reasoning_effort"], "high")
+            dcmd = dj["spawn_command"]
+            self.assertEqual(dcmd[0], str(dshx_bin))
+            self.assertEqual(dcmd[dcmd.index("--cwd") + 1], str(sub.resolve()))
+            self.assertEqual(dcmd[dcmd.index("--provider") + 1], "opencode-go")
+            self.assertEqual(dcmd[dcmd.index("--model") + 1], "deepseek-v4.1-flash")
+            self.assertEqual(dcmd[dcmd.index("--effort") + 1], "high")
+            self.assertEqual(dcmd[dcmd.index("--permission") + 1], "workspace-write")
+            self.assertEqual(dcmd[dcmd.index("--approval") + 1], "ask")
+            self.assertNotIn(token, dry.stdout + dry.stderr)
+            self.assertNotIn(token, dry.stdout + dry.stderr)
+            self.assertTrue(seen_auth)
+            self.assertTrue(all(a == f"Bearer {token}" for a in seen_auth))
+
+            disp = self.run_cli(
+                "dispatch", "--to", "dsh", "--mode", "spawn", "--cwd", "sub",
+                "--model", "qwen-server/qwen4-iq3xxs", "--reasoning-effort", "xhigh",
+                "--from", "codex:tdx", "--prompt-file", str(prompt), cwd=repo,
+            )
+            self.assertEqual(disp.returncode, 0, disp.stderr)
+            out = json.loads(disp.stdout)
+            self.assertEqual(out["spawn_transport"], "dshx")
+            self.assertEqual(out["spawn_transport_reason"], "preferred")
+            self.assertEqual(out["cwd"], str(sub.resolve()))
+            self.assertEqual(out["target_model"], "qwen-server/qwen4-iq3xxs")
+            self.assertEqual(out["target_reasoning_effort"], "xhigh")
+            self.assertNotIn(token, disp.stdout + disp.stderr)
+            self.wait_for(lambda: len(self.read_wakes()) == 1)
+            self.assertIn("status=ORPHANED", self.read_wakes()[0]["message"])
+            self.assertIn("failure_class=no_done_receipt", self.read_wakes()[0]["message"])
+
+            cmd_meta = json.loads(
+                (self.home / "projects" / "dshxproj" / "logs" / f"{out['attempt_id']}.cmd.json").read_text()
+            )
+            self.assertEqual(cmd_meta["spawn_transport"], "dshx")
+            self.assertEqual(cmd_meta["cwd"], str(sub.resolve()))
+            self.assertEqual(cmd_meta["target_model"], "qwen-server/qwen4-iq3xxs")
+            self.assertEqual(cmd_meta["reasoning_effort"], "xhigh")
+            self.assertIsNone(cmd_meta["model_patch"])
+            self.assertEqual(cmd_meta["add_dirs"], [])
+            self.assertEqual(cmd_meta["cmd"][0], str(dshx_bin))
+            self.assertNotIn("--patch", cmd_meta["cmd"])
+            self.assertNotIn(token, json.dumps(cmd_meta))
+            calls = [json.loads(line) for line in dshx_log.read_text().splitlines() if line.strip()]
+            self.assertEqual(len(calls), 1)
+            call = calls[0]
+            self.assertEqual(call["proc_cwd"], str(sub.resolve()))
+            self.assertEqual(call["args"][call["args"].index("--provider") + 1], "qwen-server")
+            self.assertEqual(call["args"][call["args"].index("--model") + 1], "qwen4-iq3xxs")
+            self.assertEqual(call["args"][call["args"].index("--effort") + 1], "xhigh")
+            self.assertIn("Implement dshx preference", call["task"])
+            self.assertIn("[agentbus receipt contract]", call["task"])
+            self.assertIn(f"working_directory: {sub.resolve()}", call["task"])
+
+            conn = connect_bus("dshxproj")
+            run_row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (out["run_id"],)).fetchone()
+            att_row = conn.execute("SELECT * FROM attempts WHERE attempt_id = ?", (out["attempt_id"],)).fetchone()
+            conn.close()
+            self.assertEqual(run_row["work_dir"], str(sub.resolve()))
+            self.assertEqual(run_row["spawn_transport"], "dshx")
+            self.assertEqual((run_row["target_model"], run_row["target_reasoning_effort"]), ("qwen-server/qwen4-iq3xxs", "xhigh"))
+            self.assertEqual(att_row["worker_session_id"], "session-dshx-1")
+
+            # Bridge offline -> transparent headless fallback (same caller flags).
+            bridge_path.unlink()
+            fb = self.run_cli(
+                "dispatch", "--to", "dsh", "--mode", "spawn", "--from", "codex:tdx",
+                "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+            )
+            self.assertEqual(fb.returncode, 0, fb.stderr)
+            fbj = json.loads(fb.stdout)
+            self.assertEqual(fbj["spawn_transport"], "dsh-headless")
+            self.assertEqual(fbj["spawn_transport_reason"], "bridge_file_missing")
+            self.assertEqual(fbj["spawn_command"][0], str(self.fake_dsh))
+
+            # Bridge online but requested effort is outside dshx CLI's whitelist -> headless.
+            bridge_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "plugin": "dsh-exec",
+                        "pid": __import__("os").getpid(),
+                        "port": port,
+                        "token": token,
+                        "base": f"http://127.0.0.1:{port}",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            max_effort = self.run_cli(
+                "dispatch", "--to", "dsh", "--mode", "spawn", "--reasoning-effort", "max",
+                "--from", "codex:tdx", "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+            )
+            self.assertEqual(max_effort.returncode, 0, max_effort.stderr)
+            mej = json.loads(max_effort.stdout)
+            self.assertEqual(mej["spawn_transport"], "dsh-headless")
+            self.assertEqual(mej["spawn_transport_reason"], "dshx_effort_unsupported")
+            self.assertEqual(mej["spawn_command"][0], str(self.fake_dsh))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_dispatch_cwd_headless_and_host_modes(self) -> None:
+        from unittest import mock
+        from agentbus.adapters import dsh_host
+
+        repo = _init_git_repo(self.root / "cwdproj")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        prompt = self.root / "cwd.md"
+        prompt.write_text("Implement cwd support\n", encoding="utf-8")
+        sub = repo / "sub"
+        sub.mkdir()
+        afile = repo / "afile"
+        afile.write_text("x\n", encoding="utf-8")
+
+        missing = self.run_cli(
+            "dispatch", "--to", "dsh", "--mode", "spawn", "--cwd", "nope",
+            "--from", "codex:tc", "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+        )
+        self.assertEqual(missing.returncode, 2)
+        self.assertEqual(json.loads(missing.stderr)["error_code"], "cwd_not_found")
+        not_dir = self.run_cli(
+            "dispatch", "--to", "dsh", "--mode", "spawn", "--cwd", "afile",
+            "--from", "codex:tc", "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+        )
+        self.assertEqual(not_dir.returncode, 2)
+        self.assertEqual(json.loads(not_dir.stderr)["error_code"], "cwd_not_directory")
+        pull_cwd = self.run_cli(
+            "dispatch", "--to", "dsh", "--cwd", "sub",
+            "--from", "codex:tc", "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+        )
+        self.assertEqual(pull_cwd.returncode, 2)
+        perr = json.loads(pull_cwd.stderr)
+        self.assertEqual(perr["error_code"], "spawn_flag_unused")
+        self.assertIn("--cwd", perr["message"])
+        host_explicit_cwd = self.invoke_main(
+            "dispatch", "--to", "dsh", "--mode", "host", "--session", "s-existing", "--cwd", "sub",
+            "--from", "codex:tc", "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+        )
+        self.assertEqual(host_explicit_cwd.returncode, 2)
+        self.assertEqual(json.loads(host_explicit_cwd.stderr)["error_code"], "host_cwd_unsupported")
+
+        # Host dedicated session is created at --cwd and prompt contract uses it.
+        dry_host = self.invoke_main(
+            "dispatch", "--to", "dsh", "--mode", "host", "--cwd", "sub",
+            "--from", "codex:tc", "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+        )
+        self.assertEqual(dry_host.returncode, 0, dry_host.stderr)
+        dhj = json.loads(dry_host.stdout)
+        self.assertEqual(dhj["cwd"], str(sub.resolve()))
+        self.assertEqual(dhj["host_cwd"], str(sub.resolve()))
+        self.assertTrue(dhj["host_create_new"])
+
+        created_calls: list[str] = []
+        sent_calls: list[tuple[str, str]] = []
+
+        def fake_create(cwd, log=None):
+            created_calls.append(cwd)
+            return dsh_host.SendResult(True, "ok", "created", "s-cwd", diagnostics={"port": 1})
+
+        def fake_select(session_id, provider, model, reasoning_effort=None, log=None):
+            return dsh_host.SendResult(True, "ok", "selected", session_id, diagnostics={"selected": {}})
+
+        def fake_rename(session_id, title, log=None):
+            return dsh_host.SendResult(True, "ok", "renamed", session_id, diagnostics={"port": 1})
+
+        def fake_send(session_id, text, log=None):
+            sent_calls.append((session_id, text))
+            return dsh_host.SendResult(True, "ok", "accepted", session_id, diagnostics={"port": 1})
+
+        with mock.patch.object(dsh_host, "create_session", side_effect=fake_create), mock.patch.object(
+            dsh_host, "select_model", side_effect=fake_select
+        ), mock.patch.object(dsh_host, "rename_session", side_effect=fake_rename), mock.patch.object(
+            dsh_host, "send_prompt", side_effect=fake_send
+        ):
+            host_disp = self.invoke_main(
+                "dispatch", "--to", "dsh", "--mode", "host", "--cwd", "sub",
+                "--from", "codex:tc", "--prompt-file", str(prompt), cwd=repo,
+            )
+        self.assertEqual(host_disp.returncode, 0, host_disp.stderr)
+        hdj = json.loads(host_disp.stdout)
+        self.assertEqual(created_calls, [str(sub.resolve())])
+        self.assertEqual(hdj["cwd"], str(sub.resolve()))
+        self.assertEqual(sent_calls[0][0], "s-cwd")
+        self.assertIn(f"working_directory: {sub.resolve()}", sent_calls[0][1])
+        conn = connect_bus("cwdproj")
+        hrow = conn.execute("SELECT * FROM runs WHERE run_id = ?", (hdj["run_id"],)).fetchone()
+        conn.close()
+        self.assertEqual(hrow["work_dir"], str(sub.resolve()))
+        self.assertIsNone(hrow["spawn_transport"])
+
+        # Headless spawn runs in --cwd; prompt/stdout snapshot reflect it.
+        self.dsh_mode_file.write_text("call_done", encoding="utf-8")
+        sp = self.run_cli(
+            "dispatch", "--to", "dsh", "--mode", "spawn", "--cwd", "sub",
+            "--from", "codex:tc", "--prompt-file", str(prompt), cwd=repo,
+        )
+        self.assertEqual(sp.returncode, 0, sp.stderr)
+        sj = json.loads(sp.stdout)
+        self.assertEqual(sj["spawn_transport"], "dsh-headless")
+        self.assertEqual(sj["cwd"], str(sub.resolve()))
+        self.wait_for(lambda: len(self.read_wakes()) == 1)
+        self.assertIn("status=SUCCEEDED", self.read_wakes()[0]["message"])
+        cmd_meta = json.loads(
+            (self.home / "projects" / "cwdproj" / "logs" / f"{sj['attempt_id']}.cmd.json").read_text()
+        )
+        self.assertEqual(cmd_meta["cwd"], str(sub.resolve()))
+        self.assertEqual(cmd_meta["spawn_transport"], "dsh-headless")
+        self.assertIn(str(sub.resolve()), cmd_meta["add_dirs"])
+        self.assertIn(str((self.home / "projects" / "cwdproj").resolve()), cmd_meta["add_dirs"])
+        self.assertIn(str((self.home).resolve()), cmd_meta["add_dirs"])
+        stdout_path = self.home / "projects" / "cwdproj" / "logs" / f"{sj['attempt_id']}.stdout.jsonl"
+        self.wait_for(
+            lambda: stdout_path.is_file()
+            and f'"cwd": "{sub.resolve()}"' in stdout_path.read_text(encoding="utf-8")
+        )
+        conn = connect_bus("cwdproj")
+        srow = conn.execute("SELECT * FROM runs WHERE run_id = ?", (sj["run_id"],)).fetchone()
+        satt = conn.execute("SELECT * FROM attempts WHERE attempt_id = ?", (sj["attempt_id"],)).fetchone()
+        conn.close()
+        self.assertEqual(srow["work_dir"], str(sub.resolve()))
+        self.assertEqual(srow["spawn_transport"], "dsh-headless")
+        self.assertEqual(satt["status"], "succeeded")
+
+        # A custom --cwd outside the repo (e.g. the parent disk workspace) still
+        # writes sandbox receipts into the project's git-common-dir when --project
+        # is explicit, so the reaper can settle them.
+        import sqlite3
+        with mock.patch(
+            "agentbus.commands.done.apply_done_record",
+            side_effect=sqlite3.OperationalError("attempt to write a readonly database"),
+        ):
+            fb = self.invoke_main(
+                "done", "--project", "cwdproj", "--token", "outside-cwd-token",
+                "--status", "succeeded", "--summary", "from parent dir", cwd=self.root,
+            )
+        self.assertEqual(fb.returncode, 0, fb.stderr)
+        fbj = json.loads(fb.stdout)
+        self.assertTrue(fbj["receipt_fallback"])
+        fb_path = Path(fbj["receipt_path"])
+        self.assertEqual(fb_path.parent, (repo / ".git" / "agentbus" / "receipts").resolve())
+        self.assertEqual(json.loads(fb_path.read_text(encoding="utf-8"))["project_id"], "cwdproj")
 
 if __name__ == "__main__":
     unittest.main()

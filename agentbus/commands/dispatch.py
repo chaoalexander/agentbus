@@ -78,6 +78,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         mode=args.mode,
         match_host_cwd=bool(getattr(args, "match_cwd", False)),
         check_live_codex=True,
+        work_dir=args.cwd,
     )
     mode = plan.dispatch_mode
     planner_may_be_closed, window_count, window_notice = _planner_window_notice(
@@ -105,6 +106,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "caller": f"{plan.caller_agent}:{plan.caller_session_id}",
             "target_model": plan.target_model,
             "target_reasoning_effort": plan.target_reasoning_effort,
+            "cwd": plan.work_dir,
             "lease_s": plan.lease_s,
             "queue_timeout_s": plan.queue_timeout_s,
             "verify_cmd": plan.verify_cmd,
@@ -112,13 +114,15 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         }
         if mode == "spawn":
             assert plan.spawn_command is not None
+            dry["spawn_transport"] = plan.spawn_transport
+            dry["spawn_transport_reason"] = plan.spawn_transport_reason
             dry["spawn_command"] = plan.spawn_command
             dry["spawn_command_shell"] = shlex.join(plan.spawn_command)
-            dry["cwd"] = str(proj.root_path)
             dry["stdin_prompt_file"] = str(prompt_file)
         elif mode == "host":
             dry["host_adapter"] = "dsh-host"
             dry["host_session_id"] = plan.host_session
+            dry["host_cwd"] = plan.work_dir
             dry["host_create_new"] = plan.host_create_new
             if plan.host_create_new:
                 dry["host_session_title"] = "<run_id>"
@@ -151,7 +155,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     host_model_data: dict[str, Any] | None = None
     host_dedicated = False
     if mode == "host" and plan.host_create_new:
-        created = dsh_host.create_session(str(proj.root_path))
+        created = dsh_host.create_session(plan.work_dir)
         if created.ok and created.session_id:
             host_session = created.session_id
             host_dedicated = True
@@ -246,13 +250,13 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             conn.execute(
                 """
                 INSERT INTO runs (
-                  run_id, project_id, caller_agent, caller_session_id, caller_cwd,
-                  target_agent, target_profile, target_model, target_reasoning_effort, dsh_session_id,
+                  run_id, project_id, caller_agent, caller_session_id, caller_cwd, work_dir,
+                  target_agent, target_profile, spawn_transport, target_model, target_reasoning_effort, dsh_session_id,
                   permission_mode, approval_policy, prompt_path,
                   verify_cmd, verify_timeout_s, lease_s, queue_timeout_s, planner_grace_s,
                   max_auto_retries, auto_retries_used, state, active_attempt_id,
                   parent_run_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -260,8 +264,10 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                     plan.caller_agent,
                     plan.caller_session_id,
                     plan.caller_cwd,
+                    plan.work_dir,
                     plan.target_agent,
                     plan.target_profile,
+                    plan.spawn_transport,
                     plan.target_model,
                     plan.target_reasoning_effort,
                     session_id_for_run,
@@ -283,7 +289,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             )
             started_snap = None
             if mode == "host":
-                started_snap = snapshot_git(proj.root_path)
+                started_snap = snapshot_git(Path(plan.work_dir))
                 conn.execute(
                     """
                     INSERT INTO attempts (
@@ -336,6 +342,9 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                     "parent_run_id": args.retry_of,
                     "queued_until": queued_until,
                     "target_profile": plan.target_profile,
+                    "spawn_transport": plan.spawn_transport,
+                    "spawn_transport_reason": plan.spawn_transport_reason,
+                    "work_dir": plan.work_dir,
                     "target_model": plan.target_model,
                     "target_reasoning_effort": plan.target_reasoning_effort,
                     "approval_policy": plan.approval_policy,
@@ -463,7 +472,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             run_id=run_id,
             attempt_id=attempt_id,
             attempt_token=attempt_token,
-            work_dir=proj.root_path,
+            work_dir=Path(plan.work_dir),
         )
         fallback_path = project_logs_dir(proj.project_id) / f"{attempt_id}.host_prompt.txt"
         write_private_file(fallback_path, full_prompt)
@@ -575,6 +584,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         "target_profile": plan.target_profile,
         "target_model": plan.target_model,
         "target_reasoning_effort": plan.target_reasoning_effort,
+        "cwd": plan.work_dir,
         "caller": f"{plan.caller_agent}:{plan.caller_session_id}",
         "lease_s": plan.lease_s,
         "queue_timeout_s": plan.queue_timeout_s,
@@ -588,6 +598,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         out["planner_may_be_closed"] = True
     out["planner_window_count"] = window_count
     if mode == "spawn":
+        out["spawn_transport"] = plan.spawn_transport
+        out["spawn_transport_reason"] = plan.spawn_transport_reason
         out["spawn_wrapper_pid"] = spawn_wrapper_pid
         out["permission_mode"] = plan.permission_mode
         out["approval_policy"] = plan.approval_policy
@@ -614,7 +626,8 @@ def register(sub) -> None:
     p.add_argument("--prompt-file", required=True, help="Path to markdown/text task prompt.")
     p.add_argument("--from", dest="caller", help="Caller session, e.g. codex:<thread-uuid> (auto-detects CODEX_THREAD_ID / AGENTBUS_CALLER).")
     p.add_argument("--model", help="DSH model as provider/model (or bare model with provider opencode-go); default opencode-go/deepseek-v4.1-flash.")
-    p.add_argument("--reasoning-effort", help="DSH reasoning effort (minimal|low|medium|high|xhigh|max); default high.")
+    p.add_argument("--reasoning-effort", help="DSH reasoning effort (off|minimal|low|medium|high|xhigh|max); default high.")
+    p.add_argument("--cwd", help="Working directory for the task (spawn/host; default: project root).")
     p.add_argument("--profile", help="DSH profile (must match pinned profile).")
     p.add_argument("--session", "--session-id", dest="session_id", help="Target DSH session ID (host: injected into it; spawn: adopted headless session).")
     p.add_argument("--match-cwd", action="store_true", help="Host mode: auto-match an existing session by cwd instead of creating a dedicated session.")

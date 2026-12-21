@@ -42,14 +42,20 @@ def _cmd_done(args: argparse.Namespace) -> int:
         raise
     except (sqlite3.Error, OSError, RuntimeError) as exc:
         # The DB/registry is unreachable (typical inside a workspace-write sandbox).
-        # Degrade to a local receipt file inside the repository for the reaper to settle.
+        # Degrade to a local receipt file inside the project's repository for the
+        # reaper to settle. Prefer the resolved project's git-common-dir so custom
+        # `--cwd DIR` (even a non-git parent directory) still lands where the reaper
+        # looks, and fall back to cwd's git location when project resolution failed.
         loc = resolve_git_location(cwd)
-        if loc is None:
+        git_common_dir = proj.git_common_dir if proj is not None else (
+            loc.git_common_dir if loc is not None else None
+        )
+        if git_common_dir is None:
             raise
         project_id = args.project or (proj.project_id if proj is not None else None)
         if not project_id:
             try:
-                marker = read_project_marker(loc.git_common_dir)
+                marker = read_project_marker(git_common_dir)
             except ProjectError:
                 marker = None
             if marker is not None:
@@ -66,7 +72,7 @@ def _cmd_done(args: argparse.Namespace) -> int:
             return 1
         try:
             receipt_path = write_done_receipt(
-                loc.git_common_dir,
+                git_common_dir,
                 project_id=project_id,
                 token=token,
                 run_id=args.run,

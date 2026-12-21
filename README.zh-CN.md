@@ -41,7 +41,7 @@ agentbus init --install-reaper --install-agent-rules
 agentbus dispatch --to dsh --prompt-file task.md
 
 # 可选模式：
-agentbus dispatch --to dsh --mode spawn --prompt-file task.md   # 新建 DSH headless worker
+agentbus dispatch --to dsh --mode spawn --prompt-file task.md   # 新建 DSH worker（优先 dshx，回退 headless）
 agentbus dispatch --to dsh --mode host  --prompt-file task.md   # 注入 DSH 桌面会话
 
 # Worker / 人工命令：
@@ -139,7 +139,7 @@ NEXT
 
 - **仅按需启用，永远不是默认或唯一路径。** 所有 Agent 默认 `pull`；host 投递需要 `--mode host` 或在 `agents.toml` 设 `mode = "host"`。host 查找、新建会话或注入失败时会降级到 pull 或通知 + 可粘贴文本，任务仍可检查。
 - **调用时读取本机凭证。** loopback Host cookie 在需要时从 `~/.dsh/.credentials.yaml` 派生，绝不打印。cookie/secret 不会出现在 `--dry-run`、`why`、事件数据、兜底 prompt、reaper 日志或 traceback 中。可选的连接缓存 `~/.agentbus/dsh_host.json` 权限为 `0600`，可随时删除。
-- **只连 loopback。** 只访问本机 DSH Desktop Host 的 `127.0.0.1:<随机端口>`。它调用六个会话/工作区 endpoint —— `session/list`、`session/create`、`session/selectModel`、`session/rename`、`session/prompt`、`workspace/archiveSession` —— 外加两个只读检查（`session/state`、`session/events`）确认 turn 真正开始。**绝不调用 `session/search`**。
+- **只连 loopback。** 只访问本机 DSH Desktop Host 的 `127.0.0.1:<随机端口>`。它调用六个会话/工作区 endpoint —— `session/list`、`session/create`、`session/selectModel`、`session/rename`、`session/prompt`、`workspace/archiveSession` —— 外加两个只读检查（`session/state`、`session/events`）确认 turn 真正开始，以及只读 `models/catalog` 供 `dsh-options` 查询模型/推理程度。**绝不调用 `session/search`**。
 - **不出网。** 不向本机之外发送任何东西；发现端口、派生凭证、RPC 全在本机完成。
 - **失败即降级。** App 未运行、无端口、缺凭据、鉴权/API 错误，或 cwd 匹配为 0/多个/超过 24 小时过期，都会 fail-closed 或降级为通知 + 可粘贴文本。host 默认新建专用会话并以 run id 命名（`session/create` + `session/rename`）；accept 该专用 run 时会 best-effort 归档（`workspace/archiveSession`，归档失败不影响 accept）。显式 `--session` 或 `--match-cwd` 匹配的会话绝不归档。
 - **accept 不等于消费。** `session/prompt` 返回 `accepted: true` 只记 `dispatched`；host 消费必须看到 dispatch 前 `session/state` cursor 之后新增的 `turn/start` 持久记录。
@@ -148,12 +148,12 @@ NEXT
 
 `~/.agentbus/agents.toml`（或 `$AGENTBUS_AGENTS_TOML`）声明 Agent 及其适配器；[agents.example.toml](agents.example.toml) 与内置默认一致。存在该文件时会完全替换内置表。
 
-- **每个 Agent 的 `mode` 默认是 `pull`**：在任意活跃窗口中手动 claim。**`spawn`** 启动新的 headless worker；**`host`** 通过本地 Host API 注入桌面 DSH 会话。两者均需显式启用。
-- **`[agents.<id>.spawn]`**：headless 启动器（`kind = "dsh-headless"`）；缺省时 spawn 请求降级为 pull。启动参数包含项目根目录、`~/.agentbus/projects/<id>/`、`~/.agentbus`（含 `registry.sqlite`，真实 worker 需要）的 `--add-dir`，以及项目根之外的 git-common-dir。
+- **每个 Agent 的 `mode` 默认是 `pull`**：在任意活跃窗口中手动 claim。**`spawn`** 启动新的 DSH worker——优先通过 `dshx` 桌面桥接（会话立刻显示在左侧栏），不可用时自动透明回退到 headless profile；`--cwd DIR` 可指定工作目录（默认项目根目录）。**`host`** 通过本地 Host API 注入桌面 DSH 会话。两者均需显式启用。
+- **`[agents.<id>.spawn]`**：DSH 启动器（`kind = "dsh-headless"`）；缺省时 spawn 请求降级为 pull。spawn 会优先选择 `dshx`（来自 `dsh-exec` 桌面插件；按 `AGENTBUS_DSHX_BIN`、`PATH`、desktop profile 发现），只要它的 loopback 桥在线就传 `--cwd`、`--provider`、`--model`、`--effort`、`--permission`、`--approval`、`--json`、`--task-file -`；否则回退 headless（`dsh --profile headless ... --patch <model.yml>`），并给工作目录、`~/.agentbus/projects/<id>/`、`~/.agentbus`（含 `registry.sqlite`）以及项目根之外的 git-common-dir 加 `--add-dir`。调用者不需要关心 transport，dry-run/JSON 会用 `spawn_transport` 与原因字段说明实际选择。
 - **`[agents.<id>.send]`**：向已有会话投递唤醒：Codex 用 `kind = "codex-queue"`，可选桌面 Host 用 `kind = "dsh-host"`；缺省时唤醒降级为通知 + 可粘贴文本（`MANUAL_WAKE`）。
 - **会话归属单向门**：从 GUI/Host 发过消息的 DSH 会话会记录 `agent-preset/selected`，headless spawn 永远不能接管。spawn preflight 会扫描 `$DSH_HOME/sessions/*/<session-id>/session*.jsonl*`（含 `.zstd`），一旦发现直接 `session_preset_locked` 并给出人工 pull/host 命令，禁止重试。
 - **二进制路径运行时发现**：`AGENTBUS_CODEX_BIN` / `AGENTBUS_DSH_BIN` > 项目 `init --codex-bin/--dsh-bin` > `agents.toml` 中带路径的 `bin` > `PATH` > app-bundle 兜底；显式覆盖失败即 fail-closed。
-- **DSH 模型选择（Codex 可决定）**：DSH 派单默认使用 `opencode-go/deepseek-v4.1-flash`（界面名 “DeepSeek V4.1 Flash 1214”），`reasoningEffort=high`。Codex 可以在每次派单用 `--model provider/model`（只写模型 id 时默认 provider 为 `opencode-go`）和 `--reasoning-effort minimal|low|medium|high|xhigh|max` 覆盖。host 模式通过 `session/selectModel` 应用（显式传入失效会话或非法模型会在创建 run 前立即失败）；spawn 模式会写入 `0600` 的 per-attempt DSH `--patch` 覆盖文件，保证 headless worker 使用指定的 provider/model/effort。
+- **DSH 模型选择（Codex 可决定）**：DSH 派单默认使用 `opencode-go/deepseek-v4.1-flash`（界面名 “DeepSeek V4.1 Flash 1214”），`reasoningEffort=high`。Codex 可以在每次派单用 `--model provider/model`（只写模型 id 时默认 provider 为 `opencode-go`）、`--reasoning-effort off|minimal|low|medium|high|xhigh|max` 和 `--cwd DIR`（spawn/host）覆盖。host 模式通过 `session/selectModel` 应用（显式传入失效会话或非法模型会在创建 run 前立即失败）；`dshx` spawn 直接传 provider/model/effort（不可用或无法表达该 effort 时回退 headless）；headless spawn 写入 `0600` 的 per-attempt `--patch` 覆盖文件。**选项发现：** Agent 派单前可以运行 `agentbus dsh-options --json`，查看 Host 模型目录及每个模型支持的推理程度、DSH 工作区/侧边栏目录、当前生效默认值和当前 spawn transport。
 - **零代码声明 Agent（OpenCode 已验证）**：在 `agents.toml` 写 `[agents.opencode] mode = "pull"` 就是完整声明式接入；`dispatch --to opencode` 不需要改任何 Python。OpenCode 执行 `agentbus claim --agent opencode`、完成任务、调用 `done`，规划者收到唤醒。非 DSH CLI 的自动 spawn 没有用新 adapter 硬凑：当前 `spawn.kind = "dsh-headless"` 会注入 DSH 专属 `--add-dir`，等真有需求时再在配置层增加通用 spawn kind。
 
 ## 人类命令：`agentbus ls --watch`
@@ -171,7 +171,7 @@ NEXT
 
 1. **两个 `codex` 二进制**：`~/.npm-global/bin/codex` 没有 `queue`；ChatGPT.app 内置 CLI（`0.179.0-alpha.5.1`）支持 `queue --thread ... --message ... --resume`。agentbus 通过 `codex queue --help` 探测并拒绝不支持的二进制。
 2. **`codex queue` 不等于送达**：忙碌/空闲的已加载 thread 会正常排空；`--resume` 在无法恢复时仍返回 0 并带警告。桌面 app-server 只走 stdio，没有可连接的 `--remote` 控制 socket，CLI 无法强制加载未打开的 thread。agentbus 改为本地度量证据（`rollout_advanced` 强、`queue_row_gone` 弱），无证据就 `WAKE_UNCONSUMED` + 重试通知。
-3. **`dsh --profile headless`**：headless CLI 本身没有 `--model` 参数；agentbus 通过 per-attempt `--patch` 覆盖文件选择模型，headless profile 默认 `opencode-go/deepseek-v4.1-flash` + `high` 并启用凭据解析。`session.lock` 冲突按结构化输出分类；忽略 stderr 上的 Electron `SecCodeCheckValidity` 噪声。真实 worker 在未把 `~/.agentbus` 加入 `--add-dir` 前读不到 `registry.sqlite`。
+3. **`dsh --profile headless` / `dshx`**：headless CLI 本身没有 `--model` 参数，所以 agentbus 通过 per-attempt `--patch` 覆盖文件选择模型，headless profile 默认 `opencode-go/deepseek-v4.1-flash` + `high` 并启用凭据解析。当 `dsh-exec` 桌面插件桥在线时，spawn 优先使用它的 `dshx` CLI（同一任务 prompt 走 stdin JSON 事件，会话实时出现在侧边栏）；桥/CLI 缺失或请求的 effort（如 `max`）不在 `dshx` CLI 白名单内时自动回退 headless。`session.lock` 冲突按结构化输出分类；忽略 stderr 上的 Electron `SecCodeCheckValidity` 噪声。真实 headless worker 在未把 `~/.agentbus` 加入 `--add-dir` 前读不到 `registry.sqlite`。
 
 ## 架构保证
 
@@ -210,7 +210,7 @@ AGENTBUS_LANG=zh agentbus ls --watch
 git clone https://github.com/chaoalexander/agentbus.git
 cd agentbus
 uv tool install --editable .      # 或: python3 -m pip install -e .
-python3 -m unittest -v           # 43 个测试；Linux + macOS
+python3 -m unittest -v           # 46 个测试；Linux + macOS
 ```
 
 普通用户首选非 editable 安装：`pipx install git+https://github.com/chaoalexander/agentbus.git`。CI 在 Ubuntu 与 macOS 的 Python 3.11 / 3.13 上运行测试。

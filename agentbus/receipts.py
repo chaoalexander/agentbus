@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .config import run_work_dir
 from .events import TERMINAL_ATTEMPT_STATES, log_event
 from .gitinfo import snapshot_git
 from .i18n import t
@@ -118,7 +119,7 @@ def apply_done_record(
                 ts=now,
             )
 
-        end_snap = snapshot_git(proj.root_path)
+        end_snap = snapshot_git(run_work_dir(proj.root_path, row))
         conn.execute(
             "UPDATE attempts SET end_head_sha = ?, end_dirty_count = ? WHERE attempt_id = ?",
             (end_snap.head_sha, end_snap.dirty_count, attempt_id),

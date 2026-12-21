@@ -362,6 +362,18 @@ def list_sessions(log: Callable[[str], None] = lambda _: None) -> SendResult:
                       diagnostics={"port": c.port, "items": items})
 
 
+def model_catalog(log: Callable[[str], None] = lambda _: None) -> SendResult:
+    """Read the Host's routable model catalog + per-model reasoning efforts (read-only)."""
+    res = _call_rpc("models/catalog", {}, log)
+    if not res.ok:
+        return res
+    value = res.diagnostics.get("value")
+    return SendResult(
+        True, "ok", "ok",
+        diagnostics={"port": res.diagnostics.get("port"), "value": value if isinstance(value, dict) else {}},
+    )
+
+
 def _call_rpc(
     method: str, args: dict, log: Callable[[str], None] = lambda _: None
 ) -> SendResult:

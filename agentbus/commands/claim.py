@@ -6,7 +6,7 @@ import argparse
 import json
 import time
 
-from ..config import parse_duration
+from ..config import parse_duration, run_work_dir
 from ..events import ACTIVE_RUN_STATES, log_event
 from ..explain import _fmt_ts, _print_json, _worker_actor
 from ..gitinfo import snapshot_git
@@ -41,7 +41,7 @@ def _claim_in_place(
     aid = active_att["attempt_id"]
     lease_s = lease_override if lease_override is not None else int(run_row["lease_s"])
     lease_until = now + lease_s
-    snap = snapshot_git(proj.root_path)
+    snap = snapshot_git(run_work_dir(proj.root_path, run_row))
     claimed_ns = time.time_ns()
     cur = conn.execute(
         """
@@ -211,7 +211,7 @@ def _open_new_attempt(
     attempt_token = make_attempt_token(attempt_id)
     lease_s = lease_override if lease_override is not None else int(run_row["lease_s"])
     lease_until = now + lease_s
-    snap = snapshot_git(proj.root_path)
+    snap = snapshot_git(run_work_dir(proj.root_path, run_row))
     claimed_ns = time.time_ns()
     conn.execute(
         """

@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from .config import ensure_private_dir, project_logs_dir
+from .config import ensure_private_dir, project_logs_dir, run_work_dir
 from .events import log_event
 from .gitinfo import snapshot_git
 from .registry import get_project
@@ -105,6 +105,7 @@ def run_verify_worker(project_id: str, attempt_id: str) -> int:
             return 0
 
         verify_cmd = str(run_row["verify_cmd"])
+        verify_cwd = run_work_dir(proj.root_path, run_row)
         logs_dir = ensure_private_dir(project_logs_dir(project_id))
         log_path = logs_dir / f"{attempt_id}.verify.log"
         now = int(time.time())
@@ -122,13 +123,13 @@ def run_verify_worker(project_id: str, attempt_id: str) -> int:
         fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             with os.fdopen(fd, "wb") as lf:
-                header = f"# agentbus verify\n# run={run_row['run_id']} attempt={attempt_id}\n# cwd={proj.root_path}\n# cmd={verify_cmd}\n\n"
+                header = f"# agentbus verify\n# run={run_row['run_id']} attempt={attempt_id}\n# cwd={verify_cwd}\n# cmd={verify_cmd}\n\n"
                 lf.write(header.encode("utf-8"))
                 lf.flush()
                 proc = subprocess.Popen(
                     verify_cmd,
                     shell=True,
-                    cwd=str(proj.root_path),
+                    cwd=str(verify_cwd),
                     stdin=subprocess.DEVNULL,
                     stdout=lf,
                     stderr=subprocess.STDOUT,
@@ -160,7 +161,7 @@ def run_verify_worker(project_id: str, attempt_id: str) -> int:
         except Exception as exc:
             launch_err = str(exc)
 
-        end_snap = snapshot_git(proj.root_path)
+        end_snap = snapshot_git(verify_cwd)
         conn.execute(
             "UPDATE attempts SET verify_exit_code = ?, end_head_sha = ?, end_dirty_count = ? WHERE attempt_id = ? AND wake_enqueued = 0",
             (exit_code, end_snap.head_sha, end_snap.dirty_count, attempt_id),

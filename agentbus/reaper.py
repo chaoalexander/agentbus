@@ -17,6 +17,7 @@ from .config import (
     agentbus_home,
     ensure_private_dir,
     project_reap_lock_path,
+    run_work_dir,
 )
 from .events import derive_run_status, log_event
 from .gitinfo import snapshot_git
@@ -142,7 +143,8 @@ def _complete_timing_out_attempt(
     run_id = att["run_id"]
     if att["dispatch_mode"] == "spawn" and att["worker_pid"] and is_pid_alive(att["worker_pid"]):
         kill_process_group(att["worker_pid"])
-    end_snap = snapshot_git(proj.root_path)
+    run_for_dir = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    end_snap = snapshot_git(run_work_dir(proj.root_path, run_for_dir) if run_for_dir is not None else proj.root_path)
     start_porcelain = att["start_porcelain"]
     if start_porcelain is not None:
         workspace_unchanged = (
@@ -595,7 +597,8 @@ def reap_project(proj: ProjectRecord, *, now: int | None = None, spawn_workers: 
                 if is_pid_alive(att["worker_pid"]):
                     continue
                 aid = att["attempt_id"]
-                end_snap = snapshot_git(proj.root_path)
+                run_for_dir = conn.execute("SELECT * FROM runs WHERE run_id = ?", (att["run_id"],)).fetchone()
+                end_snap = snapshot_git(run_work_dir(proj.root_path, run_for_dir) if run_for_dir is not None else proj.root_path)
                 conn.execute("BEGIN IMMEDIATE")
                 try:
                     fresh = conn.execute(
