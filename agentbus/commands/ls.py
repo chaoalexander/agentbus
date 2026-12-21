@@ -8,6 +8,7 @@ from ..config import agentbus_home
 from ..events import derive_run_status
 from ..explain import _print_json
 from ..gitinfo import resolve_git_location
+from ..i18n import t
 from ..reaper import is_reaper_loaded
 from ..registry import ProjectError, list_projects, read_project_marker, resolve_project
 from ..store import connect_bus
@@ -17,18 +18,23 @@ _URGENT_FLAGS = frozenset({"WAKE_UNCONSUMED", "STALLED", "DEAD_OUTBOX", "MANUAL_
 _RED, _RESET = "\x1b[31m", "\x1b[0m"
 
 
-def _connect_ro(path: Path) -> sqlite3.Connection:
-    wal = Path(str(path) + "-wal").exists() or Path(str(path) + "-shm").exists()
-    conn = sqlite3.connect(path.as_uri() + "?mode=ro" + ("" if wal else "&immutable=1"), uri=True, timeout=5.0)
-    conn.row_factory = sqlite3.Row; return conn
+def _connect_watch(path: Path) -> sqlite3.Connection:
+    # Normal connection + SQL-level query_only: participates in WAL locking for a consistent
+    # snapshot without ever writing (and busy waits are bounded to ~500ms).
+    conn = sqlite3.connect(str(path), timeout=0.5, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=500")
+    conn.execute("PRAGMA query_only=ON")
+    return conn
 
-def _collect_project_rows(project_id: str, codex_bin_cfg: str | None, now: int, *, readonly: bool = False) -> list[dict[str, Any]]:
-    if readonly:
-        path = agentbus_home() / "projects" / project_id / "bus.sqlite"
-        if not path.is_file(): return []
-        conn = _connect_ro(path)
-    else:
-        drain_outbox_for_project(project_id, codex_bin_cfg, now=now); conn = connect_bus(project_id)
+
+def _collect_project_rows(
+    project_id: str, codex_bin_cfg: str | None, now: int, *, conn=None
+) -> list[dict[str, Any]]:
+    owned = conn is None
+    if owned:
+        drain_outbox_for_project(project_id, codex_bin_cfg, now=now)
+        conn = connect_bus(project_id)
     try:
         runs = conn.execute("SELECT * FROM runs ORDER BY created_at DESC, run_id DESC LIMIT 50").fetchall()
         items: list[dict[str, Any]] = []
@@ -71,7 +77,8 @@ def _collect_project_rows(project_id: str, codex_bin_cfg: str | None, now: int, 
             )
         return items
     finally:
-        conn.close()
+        if owned:
+            conn.close()
 
 
 def _render_ls_rows(rows: list[dict[str, Any]], *, color: bool = False) -> str:
@@ -96,7 +103,7 @@ def _render_ls_rows(rows: list[dict[str, Any]], *, color: bool = False) -> str:
 def _registry_ids(sql: str = "SELECT project_id FROM projects ORDER BY project_id ASC", params: tuple = ()) -> list[str]:
     reg = agentbus_home() / "registry.sqlite"
     if not reg.is_file(): return []
-    con = _connect_ro(reg)
+    con = _connect_watch(reg)
     try: return [r[0] for r in con.execute(sql, params)]
     finally: con.close()
 
@@ -120,55 +127,93 @@ def _readonly_projects(args: argparse.Namespace) -> list[str]:
 def _parse_interval(raw: str) -> float:
     text = str(raw).strip().lower()
     try: value = float(text[:-2]) / 1000.0 if text.endswith("ms") else float(text[:-1] if text.endswith("s") else text)
-    except ValueError as exc: raise ValueError(f"invalid --interval {raw!r}; use seconds or suffix s/ms") from exc
+    except ValueError as exc: raise ValueError(t("watch.err_interval_syntax", raw=raw)) from exc
     if not math.isfinite(value) or value <= 0:
-        raise ValueError(f"--interval must be positive finite seconds, got {raw!r}")
+        raise ValueError(t("watch.err_interval_value", raw=raw))
     return value
 
 
 def _watch_frame(rows: list[dict[str, Any]], *, now: int, interval: float, all_projects: bool) -> str:
-    scope = "all projects" if all_projects else "current project"; ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
-    header = f"agentbus ls --watch  {ts}  interval={interval:g}s  {scope}  |  read-only, Ctrl-C to quit"
+    scope = t("watch.scope.all") if all_projects else t("watch.scope.current")
+    ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+    header = t("watch.header", ts=ts, interval=interval, scope=scope)
     return "\x1b[2J\x1b[H" + header + "\n" + _render_ls_rows(rows, color=True) + "\n"
 
 
 def _run_ls_watch(args: argparse.Namespace, interval: float) -> int:
     project_ids = _readonly_projects(args)
+    conns: dict[str, sqlite3.Connection] = {}
     interactive = sys.stdout.isatty() and not args.json
-    if interactive: sys.stdout.write("\x1b[?25l"); sys.stdout.flush()
+    hidden = False
     last_hash: str | None = None
     try:
+        for pid in project_ids:
+            path = agentbus_home() / "projects" / pid / "bus.sqlite"
+            if path.is_file():
+                conns[pid] = _connect_watch(path)
+        if interactive:
+            sys.stdout.write("\x1b[?25l")
+            sys.stdout.flush()
+            hidden = True
         while True:
             now = int(time.time())
-            rows = [row for pid in project_ids for row in _collect_project_rows(pid, None, now, readonly=True)]
-            if args.json:
-                payload = {"ok": True, "generated_at": now, "interval_s": interval, "read_only": True, "all": bool(args.all), "runs": rows}
-                sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n"); sys.stdout.flush()
-            else:
-                digest = hashlib.sha256(json.dumps(rows, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-                if digest != last_hash:
-                    sys.stdout.write(_watch_frame(rows, now=now, interval=interval, all_projects=args.all))
+            rows: list[dict[str, Any]] = []
+            busy = False
+            for pid, conn in conns.items():
+                try:
+                    rows.extend(_collect_project_rows(pid, None, now, conn=conn))
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if "locked" in msg or "busy" in msg:
+                        busy = True
+                        break
+                    raise
+            if not busy:
+                if args.json:
+                    payload = {
+                        "ok": True,
+                        "generated_at": now,
+                        "interval_s": interval,
+                        "read_only": True,
+                        "all": bool(args.all),
+                        "runs": rows,
+                    }
+                    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
                     sys.stdout.flush()
-                    last_hash = digest
+                else:
+                    digest = hashlib.sha256(
+                        json.dumps(rows, sort_keys=True, ensure_ascii=False).encode()
+                    ).hexdigest()
+                    if digest != last_hash:
+                        sys.stdout.write(_watch_frame(rows, now=now, interval=interval, all_projects=args.all))
+                        sys.stdout.flush()
+                        last_hash = digest
             time.sleep(interval)
     except KeyboardInterrupt:
         return 0
     finally:
-        if interactive: sys.stdout.write("\x1b[0m\x1b[?25h\n"); sys.stdout.flush()
+        for conn in conns.values():
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if hidden:
+            sys.stdout.write("\x1b[0m\x1b[?25h\n")
+            sys.stdout.flush()
 
 
 def _cmd_ls(args: argparse.Namespace) -> int:
     if args.watch:
         if (os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SESSION_ID")) and not args.force:
-            print("error: `agentbus ls --watch` is for humans; agents must use plain `agentbus ls` (it blocks your turn; pass --force only if you are not an agent)", file=sys.stderr)
+            print(t("watch.err_agent"), file=sys.stderr)
             return 2
         if not sys.stdout.isatty() and not args.json:
-            print("error: `agentbus ls --watch` requires a TTY; use plain `agentbus ls` (or `--watch --json` for NDJSON ticks)", file=sys.stderr)
+            print(t("watch.err_tty"), file=sys.stderr)
             return 2
         try:
             interval = _parse_interval(args.interval)
         except ValueError as exc:
-            print(f"error: {exc}", file=sys.stderr)
+            print(t("watch.err_prefix", msg=exc), file=sys.stderr)
             return 2
         return _run_ls_watch(args, interval)
     now = int(time.time())
@@ -188,10 +233,7 @@ def _cmd_ls(args: argparse.Namespace) -> int:
 
     print(_render_ls_rows(rows))
     if not reaper_loaded and sys.platform == "darwin":
-        print(
-            "\nwarning: com.agentbus.reap is not loaded (timeouts/async verify need `agentbus init --install-reaper`)",
-            file=sys.stderr,
-        )
+        print(t("ls.reaper_warning"), file=sys.stderr)
     return 0
 
 

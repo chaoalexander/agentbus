@@ -20,6 +20,7 @@ from .config import (
 )
 from .events import derive_run_status, log_event
 from .gitinfo import snapshot_git
+from .i18n import t
 from .notify import notify
 from .receipts import settle_receipts
 from .registry import ProjectRecord, list_projects
@@ -315,8 +316,8 @@ def _complete_timing_out_attempt(
         stats["timeouts"] += 1
         if fresh_att["dispatch_mode"] in ("pull", "host"):
             notify(
-                f"agentbus [{proj.project_id}] TIMEOUT",
-                f"{run_id}: {fresh_att['dispatch_mode']} lease expired; wake queued for planner",
+                t("notify.timeout.title", project=proj.project_id),
+                t("notify.timeout.body", run_id=run_id, mode=fresh_att["dispatch_mode"]),
             )
 
 
@@ -664,8 +665,8 @@ def reap_project(proj: ProjectRecord, *, now: int | None = None, spawn_workers: 
                     stats["queue_timeouts"] += 1
                     if mode == "pull":
                         notify(
-                            f"agentbus [{proj.project_id}] QUEUE TIMEOUT",
-                            f"{att['run_id']}: pull task was not claimed before queued_until; wake queued for planner",
+                            t("notify.queue_timeout.title", project=proj.project_id),
+                            t("notify.queue_timeout.body", run_id=att["run_id"]),
                         )
 
             # 6. Stuck queued spawn attempts (dispatch died right after COMMIT before launching wrapper).
@@ -773,8 +774,13 @@ def reap_project(proj: ProjectRecord, *, now: int | None = None, spawn_workers: 
                 if alerted:
                     stats["stalled_alerts"] += 1
                     notify(
-                        f"agentbus [{proj.project_id}] STALLED",
-                        f"{fresh['run_id']} ({fresh['state']}) waiting on {fresh['caller_agent']}:{fresh['caller_session_id']}",
+                        t("notify.stalled.title", project=proj.project_id),
+                        t(
+                            "notify.stalled.body",
+                            run_id=fresh["run_id"],
+                            state=fresh["state"],
+                            caller=f"{fresh['caller_agent']}:{fresh['caller_session_id']}",
+                        ),
                     )
         finally:
             conn.close()

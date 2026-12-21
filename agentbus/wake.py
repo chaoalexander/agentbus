@@ -16,6 +16,7 @@ from .adapters.codex import (
 )
 from .agents import AgentsConfigError, load_agents_config
 from .events import log_event
+from .i18n import t
 from .notify import notify
 from .store import connect_bus
 
@@ -288,9 +289,13 @@ def _reconcile_wake_state_conn(conn, project_id: str, ts: int) -> dict[str, int]
                 stats["unconsumed"] += 1
                 if prior is None:
                     notify(
-                        f"agentbus [{project_id}] WAKE_UNCONSUMED",
-                        f"{ob['run_id']}: codex thread {ob['target_session_id']} has a queued message waiting — "
-                        f"open the thread (wake {ob['wake_id']} was not consumed by its due time)",
+                        t("notify.wake_unconsumed.title", project=project_id),
+                        t(
+                            "notify.wake_unconsumed.body",
+                            run_id=ob["run_id"],
+                            thread=ob["target_session_id"],
+                            wake_id=ob["wake_id"],
+                        ),
                     )
             except Exception:
                 if conn.in_transaction:
@@ -630,11 +635,16 @@ def _mark_manual(
         raise
     stats["manual"] += 1
     notify(
-        f"agentbus [{project_id}] MANUAL WAKE",
-        f"{item['run_id']}/{item['attempt_id']}: {reason[:140]}; paste wake text into the planner session",
+        t("notify.manual.title", project=project_id),
+        t(
+            "notify.manual.body",
+            run_id=item["run_id"],
+            attempt_id=item["attempt_id"],
+            reason=reason[:140],
+        ),
     )
     print(
-        f"\n[agentbus] manual wake required for {item['run_id']} ({reason})\n{manual_text}\n",
+        t("wake.manual_stderr", run_id=item["run_id"], reason=reason, text=manual_text),
         file=sys.stderr,
     )
 
@@ -708,6 +718,12 @@ def _mark_failure(conn, item, error_text: str, ts: int, project_id: str, stats: 
         raise
     if dead:
         notify(
-            f"agentbus [{project_id}] WAKE FAILED",
-            f"{item['run_id']}/{item['attempt_id']}: outbox dead after {fresh['attempts']} tries ({error_text[:100]})",
+            t("notify.wake_failed.title", project=project_id),
+            t(
+                "notify.wake_failed.body",
+                run_id=item["run_id"],
+                attempt_id=item["attempt_id"],
+                attempts=fresh["attempts"],
+                error=error_text[:100],
+            ),
         )

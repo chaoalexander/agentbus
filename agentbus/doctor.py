@@ -16,6 +16,7 @@ from .agents import AgentsConfig, AgentsConfigError, agents_config_path, load_ag
 from .config import REAPER_LABEL, REAPER_PLIST_PATH, agentbus_home
 from .events import derive_run_status
 from .gitinfo import resolve_git_location
+from .i18n import t
 from .registry import ProjectError, ProjectRecord, get_project, list_projects
 from .reaper import is_reaper_loaded
 from .store import connect_bus
@@ -386,7 +387,7 @@ def format_doctor(result: dict[str, Any]) -> str:
     for c in result["checks"]:
         lines.append(f"[{c['status'].upper():<4}] {c['area']}.{c['name']}: {c['detail']}")
         if c.get("fix"):
-            lines.append(f"       fix: {c['fix']}")
+            lines.append(f"       {t('doctor.fix_prefix')}{c['fix']}")
     s = result["summary"]
     lines.append(
         f"summary: {'OK' if result['ok'] else 'PROBLEMS FOUND'} "

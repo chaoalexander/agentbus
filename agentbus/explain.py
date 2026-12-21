@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .events import TERMINAL_ATTEMPT_STATES, TERMINAL_RUN_STATES, derive_run_status
+from .i18n import current_lang, t
 from .registry import resolve_project
 from .store import connect_bus, planner_close_actions
 from .wake import format_wake_message, reconcile_wake_state
@@ -47,8 +48,11 @@ def _build_why_diagnosis(
     active_attempt: dict[str, Any] | None,
     outbox: list[dict[str, Any]],
     events: list[dict[str, Any]],
+    lang: str = "en",
 ) -> dict[str, Any]:
     """Turn durable state + events into an explicit reason and copyable next steps."""
+    def tr(key: str, **kw: Any) -> str:
+        return t(key, lang=lang, **kw)
     reasons: list[str] = []
     actions: list[str] = []
     run_id = run["run_id"]
@@ -59,58 +63,62 @@ def _build_why_diagnosis(
     close_cmds = planner_close_actions(project_id, run_id)
 
     if derived.get("wake_evidence_unknown"):
-        reasons.append(
-            f"wake {derived.get('wake_id')} outbox row was migrated from legacy 'sent' status: "
-            f"evidence strength=unknown; pre-migration consumption was never measured "
-            f"(evidence={derived.get('wake_evidence')})"
-        )
+        reasons.append(tr("diag.legacy_unknown", wake_id=derived.get("wake_id"), evidence=derived.get("wake_evidence")))
     if derived.get("planner_may_be_closed") and (
         derived.get("waiting_consume") or derived.get("wake_unconsumed") or derived.get("consumed_weak")
     ):
         thread = derived.get("planner_thread_id") or derived.get("wake_thread_id") or "<thread>"
-        reasons.append(
-            f"planner_may_be_closed: no open Codex desktop window was detected when this run was dispatched; "
-            f"the wake stays queued until you open thread {thread}"
-        )
-        actions.append(f"open codex thread {thread} so the queued wake drains")
+        reasons.append(tr("diag.planner_closed", thread=thread))
+        actions.append(tr("act.open_thread", thread=thread))
     if derived.get("waiting_consume") and active_attempt is not None:
         reasons.append(
-            f"wake {derived['wake_id']} for {active_attempt['attempt_id']} was dispatched to codex thread "
-            f"{derived.get('wake_thread_id')} at {_fmt_ts(derived.get('wake_dispatched_at'))}; waiting for local "
-            f"consumption evidence before consume_due_at={_fmt_ts(derived.get('consume_due_at'))} "
-            "(primary: rollout mtime/size advanced; weak only: queued row gone)"
+            tr(
+                "diag.waiting_consume",
+                wake_id=derived["wake_id"],
+                attempt_id=active_attempt["attempt_id"],
+                thread=derived.get("wake_thread_id"),
+                dispatched=_fmt_ts(derived.get("wake_dispatched_at")),
+                due=_fmt_ts(derived.get("consume_due_at")),
+            )
         )
     if derived.get("consumed_weak") and active_attempt is not None:
         reasons.append(
-            f"wake {derived['wake_id']} for {active_attempt['attempt_id']} recorded consumed_weak "
-            f"(strength=weak, evidence={derived.get('wake_evidence') or 'queue_row_gone'}): the queued_items row "
-            "disappeared but the rollout did not advance — consumption is NOT proven yet; awaiting strong "
-            "rollout mtime/size evidence or accept/reject"
+            tr(
+                "diag.consumed_weak",
+                wake_id=derived["wake_id"],
+                attempt_id=active_attempt["attempt_id"],
+                evidence=derived.get("wake_evidence") or "queue_row_gone",
+            )
         )
         thread = derived.get("wake_thread_id") or "<thread>"
-        actions.append(f"open codex thread {thread} to make the turn start (rollout advances)")
+        actions.append(tr("act.open_thread_start", thread=thread))
         actions.extend(close_cmds)
     if derived.get("wake_unconsumed") and active_attempt is not None:
         reasons.append(
-            f"WAKE_UNCONSUMED: wake {derived['wake_id']} for {active_attempt['attempt_id']} was queued to codex "
-            f"thread {derived.get('wake_thread_id')} at {_fmt_ts(derived.get('wake_dispatched_at'))} but no "
-            f"consumption evidence by {_fmt_ts(derived.get('consume_due_at'))} (queued item still present or "
-            "rollout unchanged); the planner has NOT received it — open that thread or it will be retried"
+            tr(
+                "diag.wake_unconsumed",
+                wake_id=derived["wake_id"],
+                attempt_id=active_attempt["attempt_id"],
+                thread=derived.get("wake_thread_id"),
+                dispatched=_fmt_ts(derived.get("wake_dispatched_at")),
+                due=_fmt_ts(derived.get("consume_due_at")),
+            )
         )
-        actions.append(
-            f"open codex thread {derived.get('wake_thread_id')} so its queued message is consumed"
-        )
+        actions.append(tr("act.open_thread_consumed", thread=derived.get("wake_thread_id")))
 
     if derived["queue_expired"] and active_attempt is not None:
         reasons.append(
-            f"queued attempt {active_attempt['attempt_id']} passed queued_until={_fmt_ts(active_attempt['queued_until'])} "
-            f"(queue_timeout_s={run['queue_timeout_s']}); nobody claimed it, and reaper/claim will mark TIMEOUT (queue_timeout)"
+            tr(
+                "diag.queue_expired",
+                attempt_id=active_attempt["attempt_id"],
+                queued_until=_fmt_ts(active_attempt["queued_until"]),
+                queue_timeout_s=run["queue_timeout_s"],
+            )
         )
         actions.append(
-            f"claim now to record the timeout and wake {caller}: "
-            f"agentbus claim --project {project_id} --run {run_id} --agent <worker>"
+            tr("act.claim_timeout", caller=caller, project_id=project_id, run_id=run_id)
         )
-        actions.append(f"or abandon: agentbus cancel --project {project_id} --run {run_id}")
+        actions.append(tr("act.abandon", project_id=project_id, run_id=run_id))
 
     if derived["waiting_planner"] and active_attempt is not None:
         if derived["stalled"]:
@@ -120,59 +128,79 @@ def _build_why_diagnosis(
                 if ev["kind"] == "stalled_alert" and ev["attempt_id"] == active_attempt["attempt_id"]
             ]
             alert_note = (
-                f"; STALLED alert recorded at {alerts[-1]['time']}"
+                tr("diag.stalled_alert_recorded", time=alerts[-1]["time"])
                 if alerts
-                else "; STALLED alert not yet recorded (reaper will record it)"
+                else tr("diag.stalled_alert_not_yet")
             )
             reasons.append(
-                f"terminal wake {derived['wake_id']} for {active_attempt['attempt_id']} was consumed at "
-                f"{_fmt_ts(derived['wake_delivered_at'])} but planner {caller} has not dispatched since; "
-                f"planner_grace_s={run['planner_grace_s']} elapsed (due {_fmt_ts(derived['planner_due_at'])}){alert_note}"
+                tr(
+                    "diag.stalled",
+                    wake_id=derived["wake_id"],
+                    attempt_id=active_attempt["attempt_id"],
+                    consumed_at=_fmt_ts(derived["wake_delivered_at"]),
+                    caller=caller,
+                    grace=run["planner_grace_s"],
+                    due=_fmt_ts(derived["planner_due_at"]),
+                    alert_note=alert_note,
+                )
             )
         else:
             reasons.append(
-                f"terminal wake {derived['wake_id']} for {active_attempt['attempt_id']} was consumed at "
-                f"{_fmt_ts(derived['wake_delivered_at'])}; waiting for planner {caller} to act within "
-                f"{run['planner_grace_s']}s (due {_fmt_ts(derived['planner_due_at'])})"
+                tr(
+                    "diag.waiting_planner",
+                    wake_id=derived["wake_id"],
+                    attempt_id=active_attempt["attempt_id"],
+                    consumed_at=_fmt_ts(derived["wake_delivered_at"]),
+                    caller=caller,
+                    grace=run["planner_grace_s"],
+                    due=_fmt_ts(derived["planner_due_at"]),
+                )
             )
-        actions.append(
-            f"act as planner {caller}: must finish your turn by running one of accept / reject / dispatch:"
-        )
+        actions.append(tr("act.planner_act", caller=caller))
         actions.extend(close_cmds)
-        actions.append(f"or resume this run: agentbus claim --project {project_id} --run {run_id} --agent <worker>")
-        actions.append(f"or abandon: agentbus cancel --project {project_id} --run {run_id}")
+        actions.append(tr("act.resume_run", project_id=project_id, run_id=run_id))
+        actions.append(tr("act.abandon", project_id=project_id, run_id=run_id))
 
     if derived["dead_outbox"] > 0:
         dead = [ob for ob in outbox if ob["status"] == "dead"]
         last = dead[-1] if dead else None
         if last is not None:
             reasons.append(
-                f"wake delivery is DEAD after {last['attempts']}/{last['max_attempts']} attempts to "
-                f"{last['target_agent']}:{last['target_session_id']}: {last['last_error'] or 'unknown error'}"
+                tr(
+                    "diag.dead_outbox",
+                    attempts=last["attempts"],
+                    max_attempts=last["max_attempts"],
+                    target=f"{last['target_agent']}:{last['target_session_id']}",
+                    error=last["last_error"] or "unknown error",
+                )
             )
-        actions.append(
-            f"fix the wake channel (codex queue --resume), then act on {run_id} manually: "
-            f"agentbus claim --project {project_id} --run {run_id} --agent <worker>"
-        )
+        actions.append(tr("act.dead_fix", run_id=run_id, project_id=project_id))
     elif derived.get("manual_outbox", 0) > 0:
         manual_rows = [ob for ob in outbox if ob["status"] == "manual"]
         last_manual = manual_rows[-1] if manual_rows else None
         if last_manual is not None:
             reasons.append(
-                f"wake delivery was NOT automatic: no send adapter is configured for agent "
-                f"'{last_manual['target_agent']}' ({last_manual['last_error'] or 'manual wake'}); "
-                "paste the WAKE TEXT into that session"
+                tr(
+                    "diag.manual_outbox",
+                    agent=last_manual["target_agent"],
+                    error=last_manual["last_error"] or "manual wake",
+                )
             )
-        actions.append(
-            "paste the WAKE TEXT into the planner session, or declare [agents.<agent>.send] in agents.toml"
-        )
+        actions.append(tr("act.manual_paste"))
     elif derived["pending_outbox"] > 0:
         pending = [ob for ob in outbox if ob["status"] in ("pending", "sending")]
         last = pending[-1] if pending else None
         if last is not None:
             reasons.append(
-                f"wake {last['wake_id']} is {last['status']} ({last['attempts']}/{last['max_attempts']} attempts, "
-                f"next_retry_at={_fmt_ts(last['next_retry_at'])}, last_error={last['last_error'] or 'none'})"
+                tr(
+                    "diag.pending_outbox",
+                    wake_id=last["wake_id"],
+                    status=last["status"],
+                    attempts=last["attempts"],
+                    max_attempts=last["max_attempts"],
+                    retry_at=_fmt_ts(last["next_retry_at"]),
+                    error=last["last_error"] or "none",
+                )
             )
 
     if active_attempt is not None:
@@ -181,34 +209,42 @@ def _build_why_diagnosis(
         worker = _worker_actor(active_attempt["worker_agent"], active_attempt["worker_session_id"])
         if st == "running":
             reasons.append(
-                f"attempt {aid} is running (worker={worker}, lease_until={_fmt_ts(active_attempt['lease_until'])}); "
-                "if the worker never calls done the reaper marks TIMEOUT after the lease"
+                tr(
+                    "diag.running",
+                    aid=aid,
+                    worker=worker,
+                    lease=_fmt_ts(active_attempt["lease_until"]),
+                )
             )
-            actions.append(
-                f"wait for completion/lease expiry, or supersede: "
-                f"agentbus claim --project {project_id} --run {run_id} --agent <worker> --force"
-            )
-            actions.append(f"or cancel: agentbus cancel --project {project_id} --run {run_id}")
+            actions.append(tr("act.running_wait", project_id=project_id, run_id=run_id))
+            actions.append(tr("act.cancel", project_id=project_id, run_id=run_id))
         elif st == "verifying":
-            reasons.append(
-                f"attempt {aid} reported success and async verify is in progress "
-                f"(verify due {_fmt_ts(active_attempt['verify_due_at'])})"
-            )
-            actions.append("wait for verify to finish; reaper will wake the planner on pass, fail, or timeout")
+            reasons.append(tr("diag.verifying", aid=aid, due=_fmt_ts(active_attempt["verify_due_at"])))
+            actions.append(tr("act.verify_wait"))
         elif st == "timing_out":
-            reasons.append(f"attempt {aid} lease expired and the reaper is finalizing it (timeout/auto-retry path)")
-            actions.append("wait for the next reaper sweep (or run `agentbus _reap`)")
+            reasons.append(tr("diag.timing_out", aid=aid))
+            actions.append(tr("act.timing_wait"))
         elif st == "queued" and not derived["queue_expired"]:
             reasons.append(
-                f"attempt {aid} is queued ({active_attempt['dispatch_mode']}) and must be claimed/started "
-                f"before {_fmt_ts(active_attempt['queued_until'])}"
+                tr(
+                    "diag.queued",
+                    aid=aid,
+                    mode=active_attempt["dispatch_mode"],
+                    queued_until=_fmt_ts(active_attempt["queued_until"]),
+                )
             )
-            actions.append(f"claim now: agentbus claim --project {project_id} --run {run_id} --agent <worker>")
-            actions.append(f"or cancel: agentbus cancel --project {project_id} --run {run_id}")
+            actions.append(tr("act.claim_now", project_id=project_id, run_id=run_id))
+            actions.append(tr("act.cancel", project_id=project_id, run_id=run_id))
         if st in TERMINAL_ATTEMPT_STATES and (active_attempt["failure_class"] or active_attempt["summary"]):
             reasons.append(
-                f"attempt {aid} finished status={st} failure_class={active_attempt['failure_class'] or 'none'} "
-                f"retryable={str(bool(active_attempt['retryable'])).lower()}: {active_attempt['summary'] or '-'}"
+                tr(
+                    "diag.attempt_finished",
+                    aid=aid,
+                    status=st,
+                    fclass=active_attempt["failure_class"] or "none",
+                    retryable=str(bool(active_attempt["retryable"])).lower(),
+                    summary=active_attempt["summary"] or "-",
+                )
             )
 
     if state == "cancelled":
@@ -216,45 +252,56 @@ def _build_why_diagnosis(
         if cancels:
             cdata = cancels[-1]["data"]
             reasons.append(
-                f"run was cancelled (outcome={cdata.get('outcome')}, reason={cdata.get('reason') or 'none'}); "
-                "tokens are invalidated, late done is rejected, and terminal history is immutable"
+                tr(
+                    "diag.cancelled",
+                    outcome=cdata.get("outcome"),
+                    reason=cdata.get("reason") or "none",
+                )
             )
-        actions.append(
-            f"reopen manually if needed: agentbus claim --project {project_id} --run {run_id} --agent <worker> --force"
-        )
+        actions.append(tr("act.reopen", project_id=project_id, run_id=run_id))
     elif state in TERMINAL_RUN_STATES and not derived["waiting_planner"]:
         if acceptance == "accepted":
-            reasons.append("result was accepted by the planner (acknowledged; no longer waiting)")
-            actions.append("accepted; no action is pending")
+            reasons.append(tr("diag.accepted"))
+            actions.append(tr("act.accepted"))
         elif acceptance == "rejected":
             reasons.append(
-                f"result was rejected by the planner: {acceptance_reason or '(no reason recorded)'}"
+                tr("diag.rejected", reason=acceptance_reason or "(no reason recorded)")
             )
             actions.extend(close_cmds)
-            actions.append(f"or resume this run manually: agentbus claim --project {project_id} --run {run_id} --agent <worker>")
+            actions.append(tr("act.resume_manually", project_id=project_id, run_id=run_id))
         elif state == "succeeded":
             actions.extend(close_cmds)
         else:
             actions.extend(close_cmds)
-            actions.append(f"or resume this run manually: agentbus claim --project {project_id} --run {run_id} --agent <worker>")
-            actions.append(f"or abandon: agentbus cancel --project {project_id} --run {run_id}")
+            actions.append(tr("act.resume_manually", project_id=project_id, run_id=run_id))
+            actions.append(tr("act.abandon", project_id=project_id, run_id=run_id))
 
     replies = [ev for ev in events if ev["kind"] == "planner_replied"]
     if replies:
         last_reply = replies[-1]
         rdata = last_reply.get("data") or {}
         reasons.append(
-            f"planner reply observed at {last_reply['time']} (source={rdata.get('source') or 'unknown'}): "
-            f"{rdata.get('summary') or '(no summary)'}"
+            tr(
+                "diag.reply",
+                time=last_reply["time"],
+                source=rdata.get("source") or "unknown",
+                summary=rdata.get("summary") or "(no summary)",
+            )
         )
     deduped_actions: list[str] = []
     for act in actions:
         if act not in deduped_actions:
             deduped_actions.append(act)
     if not reasons:
-        reasons.append(f"no failure or stall detected (state={state}, attempt_status={active_attempt['status'] if active_attempt else 'none'})")
+        reasons.append(
+            tr(
+                "diag.no_issues",
+                state=state,
+                status=active_attempt["status"] if active_attempt else "none",
+            )
+        )
     if not deduped_actions:
-        deduped_actions.append("none")
+        deduped_actions.append(tr("act.none"))
     return {"reasons": reasons, "next_actions": deduped_actions}
 
 
@@ -332,6 +379,7 @@ def _cmd_why(args: argparse.Namespace) -> int:
             active_attempt=active_attempt,
             outbox=outbox,
             events=events,
+            lang="en" if args.json else current_lang(),
         )
         if args.json:
             _print_json(

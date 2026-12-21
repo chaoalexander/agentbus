@@ -73,7 +73,8 @@ agentbus ls --watch [--interval 3] [--all] [--project <id>] [--force]
 agentbus ls --watch --json [--interval 3] [--all]   # NDJSON, one object per tick
 ```
 
-- **Read-only by contract**: opens project SQLite with `mode=ro` (and `immutable=1` when no WAL sidecar exists, so it creates no `-wal`/`-shm` files). It never runs wake reconciliation, outbox retries, reaper kickstart, notifications, or any write. `why` does run local reconciliation first — `--watch` deliberately does not reuse that path.
+- **Read-only by contract**: opens one SQLite connection per watched project for the whole watch lifetime with `PRAGMA query_only=ON` (SQL-level write refusal); it never sets `journal_mode`, never runs wake reconciliation, outbox retries, reaper kickstart, notifications, or any write. Each tick is a standalone autocommit SELECT with a ~500ms busy timeout. `why` does run local reconciliation first — `--watch` deliberately does not reuse that path.
+- **Safe concurrently with the reaper**: uses a normal WAL-participating connection for consistent snapshots; if the DB is busy/locked, that refresh is skipped, the previous frame is kept, and the next tick retries.
 - **Foreground terminal loop, not a service**: no plist, no daemon. Redraws use ANSI clear-screen; the snapshot is hashed so unchanged content is not redrawn (no flicker). Header shows last-redraw timestamp, interval, project scope, and `read-only, Ctrl-C to quit`.
 - `--interval` defaults to `3` seconds; accepts bare seconds (`0.5`), `s` (`3s`) or `ms` (`500ms`). Positive finite values only.
 - Only actionable flags are highlighted: `WAKE_UNCONSUMED`, `STALLED`, `DEAD_OUTBOX`, `MANUAL_WAKE`, `PLANNER_MAY_BE_CLOSED`. Other text stays plain.
@@ -81,6 +82,18 @@ agentbus ls --watch --json [--interval 3] [--all]   # NDJSON, one object per tic
 - Non-TTY (pipes, cron, CI) fails with an error and tells you to use plain `agentbus ls`, except `--watch --json`, which prints one compact JSON object per tick (NDJSON: `ok`, `generated_at`, `interval_s`, `read_only`, `all`, `runs`) for future xbar/SwiftBar-style integrations.
 - **Agent guard**: if `CODEX_THREAD_ID` or `CODEX_SESSION_ID` is set, `--watch` refuses with "for humans; agents must use plain `agentbus ls`" unless `--force` is given. Agents must never use `--watch` (it blocks their turn); see [USAGE-FOR-AGENTS.md](USAGE-FOR-AGENTS.md).
 - Supports `--all` across registered projects (read-only registry query).
+
+## 6. Language (`AGENTBUS_LANG`)
+
+```bash
+AGENTBUS_LANG=zh agentbus why <run-id>
+AGENTBUS_LANG=zh agentbus ls --watch
+AGENTBUS_LANG=zh agentbus doctor
+```
+
+- `AGENTBUS_LANG=zh` switches human-facing runtime text to Chinese; default is `en`; unknown values silently fall back to `en`.
+- Localized: macOS notification titles/bodies, `why` text-mode DIAGNOSIS prose (and human-readable NEXT prose), `ls --watch` header/errors, plain stderr hints, and the `fix:` label in doctor text output.
+- **Never localized (byte-identical across languages)**: all `--json` output and machine payloads, command/flag/status/event names, DB/log contents, and every message sent to an agent (wake payload, closing rule, close-out commands).
 
 ## First-run smoke test
 

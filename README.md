@@ -159,7 +159,8 @@ This is an operating precondition, not an optional nicety:
 
 `agentbus ls --watch` is a foreground, **read-only** refresh for a terminal (no web panel, no daemon, no plist):
 
-- Opens SQLite with `mode=ro`; never runs wake reconciliation, outbox retries, reaper kickstart, notifications, or writes.
+- Opens SQLite with a normal connection + `PRAGMA query_only=ON` (SQL-level write refusal), reusing one connection for the whole watch lifetime; each tick is a standalone autocommit SELECT with a ~500ms busy timeout. It never sets `journal_mode`, runs wake reconciliation, retries outbox, kickstarts the reaper, sends notifications, or writes.
+- Safe alongside the reaper: it participates in WAL locking for consistent snapshots; if the database is busy/locked, that tick is skipped, the previous frame is kept, and the next tick retries.
 - Default `--interval 3` (accepts `0.5`, `3s`, `500ms`); redraws only when the snapshot changes; urgent flags are highlighted; Ctrl-C exits `0` and restores the cursor.
 - Needs a TTY, except `--watch --json` emits one JSON line per tick (NDJSON) for future status-bar integrations.
 - Refuses to run when `CODEX_THREAD_ID` / `CODEX_SESSION_ID` is set unless `--force` is passed — it is for humans; agents must never block their turn with it.
@@ -199,13 +200,24 @@ Defaults are intentionally conservative:
 - Always passes `--add-dir` for the project root, `~/.agentbus/projects/<id>/`, `~/.agentbus` (registry), plus `<git_common_dir>` when outside `project_root`.
 - Records `cmd.json`, `stdout.jsonl`, `stderr.log`, `verify.log`, and host fallback prompts under `~/.agentbus/projects/<id>/logs/` (`0700` dirs / `0600` files).
 
+## Language (`AGENTBUS_LANG`)
+
+Runtime human-facing text defaults to English and can be switched to Chinese:
+
+```bash
+AGENTBUS_LANG=zh agentbus why <run-id>
+AGENTBUS_LANG=zh agentbus ls --watch
+```
+
+`AGENTBUS_LANG=zh` localizes macOS notification titles/bodies, `why` text-mode DIAGNOSIS prose, `ls --watch` header/errors, and plain stderr hints. `AGENTBUS_LANG=en` is the default; unknown values silently fall back to English. **JSON output (`--json` and all machine payloads), flag/status/event names, and every message sent to an agent (wake payload, closing rules, close-out commands) are never translated and stay byte-identical across languages.**
+
 ## Development
 
 ```bash
 git clone https://github.com/chaoalexander/agentbus.git
 cd agentbus
 uv tool install --editable .      # or: python3 -m pip install -e .
-python3 -m unittest -v           # 36 tests; Linux + macOS
+python3 -m unittest -v           # 41 tests; Linux + macOS
 ```
 
 Preferred non-editable install for users: `pipx install git+https://github.com/chaoalexander/agentbus.git`. CI runs the test suite on Ubuntu and macOS with Python 3.11 and 3.13.

@@ -8,6 +8,7 @@ from typing import Any
 
 from .events import TERMINAL_ATTEMPT_STATES, log_event
 from .gitinfo import snapshot_git
+from .i18n import t
 from .notify import notify
 from .registry import ProjectRecord
 from .store import connect_bus, enqueue_wake_in_tx
@@ -198,8 +199,8 @@ def apply_done_record(
         conn.execute("COMMIT")
         if status == "blocked":
             notify(
-                f"agentbus [{proj.project_id}] BLOCKED",
-                f"{rid}: {(summary or 'needs planner input')[:120]}",
+                t("notify.blocked.title", project=proj.project_id),
+                t("notify.blocked.body", run_id=rid, summary=(summary or "needs planner input")[:120]),
             )
         return 0, {
             "ok": True,

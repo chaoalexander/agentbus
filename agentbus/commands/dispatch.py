@@ -17,6 +17,7 @@ from ..config import project_logs_dir, project_prompts_dir, write_private_file
 from ..events import derive_run_status, log_event
 from ..explain import _fmt_ts, _print_json
 from ..gitinfo import snapshot_git
+from ..i18n import t
 from ..notify import notify
 from ..preflight import PreflightError, run_dispatch_preflight
 from ..reaper import kickstart_reaper
@@ -83,7 +84,10 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     )
     extra_warnings = [window_notice] if window_notice else []
     if window_notice:
-        print(f"[agentbus] {window_notice}", file=sys.stderr)
+        print(
+            f"[agentbus] {t('dispatch.window_closed', thread=plan.caller_session_id)}",
+            file=sys.stderr,
+        )
 
     if args.dry_run:
         dry: dict[str, Any] = {
@@ -466,8 +470,14 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         if host_delivery == "fallback":
             host_out["host_failure_kind"] = err_kind
             notify(
-                f"agentbus [{proj.project_id}] HOST FALLBACK",
-                f"{run_id}: DSH host delivery failed ({err_kind}); paste prompt from {fallback_path} into session {host_session}",
+                t("notify.host_fallback.title", project=proj.project_id),
+                t(
+                    "notify.host_fallback.body",
+                    run_id=run_id,
+                    kind=err_kind,
+                    path=fallback_path,
+                    session=host_session,
+                ),
             )
             fallback_text = (
                 sent_result.fallback_text
@@ -475,18 +485,22 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 else full_prompt
             )
             print(
-                f"\n[agentbus] DSH host delivery failed ({err_kind}: {err_detail}).",
+                t("dispatch.host_failed_line", kind=err_kind, detail=err_detail),
                 file=sys.stderr,
             )
             print(
-                f"[agentbus] run {run_id} is running with its attempt token embedded; "
-                f"paste this into DSH session {host_session}:\n{fallback_text}\n",
+                t(
+                    "dispatch.host_fallback_paste_line",
+                    run_id=run_id,
+                    session=host_session,
+                    text=fallback_text,
+                ),
                 file=sys.stderr,
             )
     else:
         notify(
-            f"agentbus [{proj.project_id}] new pull task",
-            f"{run_id} queued (run `agentbus claim --project {proj.project_id} --run {run_id}`)",
+            t("notify.new_pull.title", project=proj.project_id),
+            t("notify.new_pull.body", run_id=run_id, project=proj.project_id),
         )
 
     kickstart_reaper()

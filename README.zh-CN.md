@@ -159,7 +159,8 @@ NEXT
 
 `agentbus ls --watch` 是终端里的前台、**只读**刷新（没有网页面板、没有服务、没有 plist）：
 
-- 用 `mode=ro` 打开 SQLite；绝不做 wake 对账、outbox 重投、reaper kickstart、通知或任何写操作。
+- 用普通连接 + `PRAGMA query_only=ON`（SQL 层拒绝写入）打开 SQLite，整个 watch 生命周期复用一个连接；每个 tick 在 autocommit 下做独立 SELECT，busy_timeout 约 500ms。绝不设置 `journal_mode`，不做 wake 对账、outbox 重投、reaper kickstart、通知或任何写操作。
+- 可与 reaper 并发运行：正常参与 WAL 加锁以获得一致快照；遇到 busy/locked 时跳过本次刷新、保留上一帧，下一个 tick 重试。
 - 默认 `--interval 3`（支持 `0.5`、`3s`、`500ms`）；快照不变不重绘；只高亮需要动作的 flag；Ctrl-C 干净退出并恢复光标。
 - 需要 TTY；非 TTY 可用 `--watch --json`，每个 tick 输出一行 JSON（NDJSON），给将来的状态栏集成留口。
 - 检测到 `CODEX_THREAD_ID` / `CODEX_SESSION_ID` 时拒绝运行（除非显式 `--force`）——它是给人用的，Agent 绝不能阻塞自己的回合。
@@ -191,13 +192,24 @@ NEXT
 - 始终传入项目根、`~/.agentbus/projects/<id>/`、`~/.agentbus`（registry）的 `--add-dir`，项目外还有 `<git_common_dir>`。
 - 日志与兜底 prompt 记录在 `~/.agentbus/projects/<id>/logs/`（目录 `0700`，文件 `0600`）。
 
+## 语言选项（`AGENTBUS_LANG`）
+
+面向人的运行时文案默认英文，可切换为中文：
+
+```bash
+AGENTBUS_LANG=zh agentbus why <run-id>
+AGENTBUS_LANG=zh agentbus ls --watch
+```
+
+`AGENTBUS_LANG=zh` 会翻译 macOS 通知标题/正文、`why` 文本模式的 DIAGNOSIS 散文、`ls --watch` 表头/错误提示，以及 stderr 的普通提示文案。默认 `en`；未知取值静默回落英文。**`--json` 与所有机器输出、flag/状态/事件名、以及发给 Agent 的全部消息（wake payload、closing rule、收尾命令）永远不翻译，不同语言下逐字节一致。**
+
 ## 开发
 
 ```bash
 git clone https://github.com/chaoalexander/agentbus.git
 cd agentbus
 uv tool install --editable .      # 或: python3 -m pip install -e .
-python3 -m unittest -v           # 36 个测试；Linux + macOS
+python3 -m unittest -v           # 41 个测试；Linux + macOS
 ```
 
 普通用户首选非 editable 安装：`pipx install git+https://github.com/chaoalexander/agentbus.git`。CI 在 Ubuntu 与 macOS 的 Python 3.11 / 3.13 上运行测试。

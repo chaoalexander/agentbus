@@ -3351,7 +3351,13 @@ kind = "dsh-host"
         # Same snapshot on consecutive ticks -> only the first frame is emitted (hash dedup).
         out = io.StringIO()
         args = SimpleNamespace(watch=True, json=False, all=False, interval=3.0, force=False, project=None)
+        dummy_db = self.home / "projects" / "p" / "bus.sqlite"
+        dummy_db.parent.mkdir(parents=True, exist_ok=True)
+        dummy_db.write_bytes(b"")
+        fake_conn = mock.MagicMock()
         with mock.patch.object(ls_mod, "_readonly_projects", return_value=["p"]), mock.patch.object(
+            ls_mod, "_connect_watch", return_value=fake_conn
+        ), mock.patch.object(
             ls_mod, "_collect_project_rows", return_value=[item(["WAITING_PLANNER"])]
         ), mock.patch.object(ls_mod.time, "time", return_value=1_700_000_000), mock.patch.object(
             ls_mod.time, "sleep", side_effect=[None, KeyboardInterrupt]
@@ -3360,11 +3366,12 @@ kind = "dsh-host"
         self.assertEqual(rc, 0)
         self.assertEqual(out.getvalue().count("\x1b[2J\x1b[H"), 1)
         self.assertIn("read-only, Ctrl-C to quit", out.getvalue())
+        fake_conn.close.assert_called_once()
 
     def test_ls_watch_cli_refusals_ndjson_readonly_and_ctrl_c(self) -> None:
-        import hashlib
         import signal
         from unittest import mock
+        from agentbus.commands import ls as ls_mod
 
         repo = _init_git_repo(self.root / "watch")
         self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
@@ -3415,15 +3422,19 @@ kind = "dsh-host"
         )
         fake_osascript.chmod(0o755)
 
-        db_dir = self.home / "projects" / "watch"
-        def dir_hashes() -> dict[str, str]:
-            return {
-                p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                for p in sorted(db_dir.iterdir())
-                if p.name.startswith("bus.sqlite")
-            }
+        db_path = self.home / "projects" / "watch" / "bus.sqlite"
 
-        hashes_before = dir_hashes()
+        def logical_state() -> dict[str, list[dict]]:
+            c = ls_mod._connect_watch(db_path)
+            try:
+                return {
+                    t: [dict(r) for r in c.execute(f"SELECT * FROM {t} ORDER BY 1").fetchall()]
+                    for t in ("runs", "attempts", "events", "outbox")
+                }
+            finally:
+                c.close()
+
+        state_before = logical_state()
         env = dict(self.env)
         env["AGENTBUS_NO_NOTIFY"] = "0"
         p = subprocess.Popen(
@@ -3452,8 +3463,8 @@ kind = "dsh-host"
             self.assertTrue(obj["read_only"])
             self.assertEqual(obj["interval_s"], 0.1)
             self.assertIn("WAKE_UNCONSUMED", obj["runs"][0]["flags"])
-        # Read-only proof: DB files byte-identical, outbox untouched, no events, no notifications.
-        self.assertEqual(dir_hashes(), hashes_before)
+        # Read-only proof: logical state unchanged (file bytes may change via WAL checkpoints).
+        self.assertEqual(logical_state(), state_before)
         conn = connect_bus("watch")
         self.assertEqual([dict(r) for r in conn.execute("SELECT * FROM outbox ORDER BY id").fetchall()], before_outbox)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], before_events)
@@ -3524,6 +3535,328 @@ kind = "dsh-host"
         self.assertIn("\x1b[?25h", text)  # cursor restored
         self.assertNotIn("Traceback", text)
         self.assertIn("\x1b[31mWAKE_UNCONSUMED\x1b[0m", text)  # urgent flag highlighted
+
+    def test_ls_watch_connection_query_only_and_source_has_no_immutable(self) -> None:
+        from agentbus.commands import ls as ls_mod
+
+        repo = _init_git_repo(self.root / "watchconn")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        db_path = self.home / "projects" / "watchconn" / "bus.sqlite"
+        conn = ls_mod._connect_watch(db_path)
+        try:
+            self.assertIsNone(conn.isolation_level)  # autocommit
+            self.assertEqual(conn.execute("PRAGMA query_only").fetchone()[0], 1)
+            self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 500)
+            with self.assertRaises(sqlite3.OperationalError):
+                conn.execute("INSERT INTO counters(name, value) VALUES ('x', 1)")
+            with self.assertRaises(sqlite3.OperationalError):
+                conn.execute("CREATE TABLE nope(x)")
+        finally:
+            conn.close()
+
+        # Source-level guard (the literal is assembled so this test itself does not trip the gate).
+        needle = ("immut" + "able" + "=").encode()
+        hits = []
+        for p in REPO_ROOT.rglob("*"):
+            if not p.is_file() or any(part in (".git", "__pycache__", "build", ".venv") for part in p.parts):
+                continue
+            try:
+                raw = p.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw:
+                continue
+            if needle in raw:
+                hits.append(str(p.relative_to(REPO_ROOT)))
+        self.assertEqual(hits, [])
+
+    def test_ls_watch_busy_tick_skipped_and_next_tick_recovers(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+        import io
+        from agentbus.commands import ls as ls_mod
+
+        repo = _init_git_repo(self.root / "watchbusy")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        prompt = self.root / "wb.md"
+        prompt.write_text("busy\n", encoding="utf-8")
+        d = json.loads(
+            self.run_cli("dispatch", "--to", "pull", "--from", "codex:tb", "--prompt-file", str(prompt), cwd=repo).stdout
+        )
+        db_path = self.home / "projects" / "watchbusy" / "bus.sqlite"
+        setup = sqlite3.connect(str(db_path))
+        setup.execute("PRAGMA journal_mode=DELETE")
+        setup.close()
+        # In rollback-journal mode an EXCLUSIVE write transaction blocks readers after busy_timeout.
+        blocker = sqlite3.connect(str(db_path), isolation_level=None, timeout=0.5)
+        out = io.StringIO()
+        calls = {"n": 0}
+        args = SimpleNamespace(watch=True, json=False, all=False, interval=3.0, force=False, project=None)
+
+        def fake_sleep(_interval: float) -> None:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                blocker.execute("BEGIN EXCLUSIVE")
+                blocker.execute("UPDATE runs SET state = 'failed' WHERE run_id = ?", (d["run_id"],))
+            elif calls["n"] == 2:
+                blocker.execute("ROLLBACK")
+                writer = sqlite3.connect(str(db_path), timeout=5.0)
+                try:
+                    writer.execute("UPDATE runs SET state = 'failed' WHERE run_id = ?", (d["run_id"],))
+                    writer.commit()
+                finally:
+                    writer.close()
+            else:
+                raise KeyboardInterrupt
+
+        t0 = time.time()
+        try:
+            with mock.patch.object(ls_mod, "_readonly_projects", return_value=["watchbusy"]), mock.patch.object(
+                ls_mod.time, "sleep", side_effect=fake_sleep
+            ), mock.patch.object(ls_mod.sys, "stdout", out):
+                rc = ls_mod._run_ls_watch(args, 3.0)
+        finally:
+            try:
+                blocker.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            blocker.close()
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls["n"], 3)
+        self.assertLess(time.time() - t0, 3.0)  # ~500ms busy wait, not 5s
+        text = out.getvalue()
+        frames = text.split("\x1b[2J\x1b[H")[1:]
+        # Tick 1 drew "queued"; tick 2 was locked and skipped (previous frame kept); tick 3 redrew "failed".
+        self.assertEqual(len(frames), 2)
+        self.assertIn("queued", frames[0])
+        self.assertIn("failed", frames[1])
+        self.assertNotIn("database is locked", text)
+        self.assertNotIn("Traceback", text)
+
+    def test_ls_watch_concurrent_writes_visible_without_corruption(self) -> None:
+        import signal
+        import threading
+
+        repo = _init_git_repo(self.root / "watchconc")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        prompt = self.root / "wc.md"
+        prompt.write_text("concurrent\n", encoding="utf-8")
+        d1 = json.loads(
+            self.run_cli("dispatch", "--to", "pull", "--from", "codex:tc1", "--prompt-file", str(prompt), cwd=repo).stdout
+        )
+        db_path = self.home / "projects" / "watchconc" / "bus.sqlite"
+        p = subprocess.Popen(
+            [sys.executable, "-m", "agentbus", "ls", "--watch", "--json", "--interval", "50ms"],
+            cwd=str(repo), env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+        lines: list[str] = []
+        stop = threading.Event()
+        writer_errors: list[str] = []
+
+        def read_obj() -> dict:
+            line = p.stdout.readline()
+            if not line.strip():
+                self.fail(f"watch exited early rc={p.poll()} stderr={p.stderr.read()!r}")
+            lines.append(line)
+            return json.loads(line)
+
+        th: threading.Thread | None = None
+        try:
+            first = read_obj()
+            self.assertIn(d1["run_id"], [r["run_id"] for r in first["runs"]])
+
+            def writer() -> None:
+                con = sqlite3.connect(str(db_path), timeout=5.0)
+                try:
+                    for _ in range(200):
+                        con.execute("BEGIN IMMEDIATE")
+                        con.execute(
+                            "UPDATE runs SET updated_at = updated_at + 1 WHERE run_id = ?", (d1["run_id"],)
+                        )
+                        con.commit()
+                        if stop.is_set():
+                            break
+                        time.sleep(0.005)
+                except Exception as exc:  # pragma: no cover - assertion below reports it
+                    writer_errors.append(repr(exc))
+                finally:
+                    con.close()
+
+            th = threading.Thread(target=writer, daemon=True)
+            th.start()
+            for _ in range(2):
+                read_obj()
+            d2 = self.run_cli(
+                "dispatch", "--to", "pull", "--from", "codex:tc2", "--prompt-file", str(prompt), cwd=repo
+            )
+            self.assertEqual(d2.returncode, 0, d2.stderr)
+            new_run = json.loads(d2.stdout)["run_id"]
+            seen = False
+            for _ in range(60):
+                obj = read_obj()
+                if new_run in [r["run_id"] for r in obj["runs"]]:
+                    seen = True
+                    break
+            self.assertTrue(seen, "new run was not visible within finite watch ticks")
+            stop.set()
+            th.join(timeout=5)
+            self.assertEqual(writer_errors, [])
+            p.send_signal(signal.SIGINT)
+            rest, err = p.communicate(timeout=8)
+            lines.extend(ln for ln in rest.splitlines() if ln.strip())
+        finally:
+            stop.set()
+            if th is not None:
+                th.join(timeout=2)
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        self.assertEqual(p.returncode, 0, err)
+        blob = "\n".join(lines) + "\n" + err
+        self.assertNotIn("malformed", blob.lower())
+        self.assertNotIn("corrupt", blob.lower())
+        self.assertNotIn("Traceback", blob)
+        objs = [json.loads(ln) for ln in lines]
+        self.assertTrue(all(o["ok"] and o["read_only"] for o in objs))
+        self.assertTrue(any(new_run in [r["run_id"] for r in o["runs"]] for o in objs))
+        con = sqlite3.connect(str(db_path))
+        try:
+            self.assertEqual(con.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        finally:
+            con.close()
+        print(f"concurrent watch test: ticks={len(objs)} new_run={new_run} saw_new=True stale=False corrupt_scan=clean integrity=ok stderr_empty={err == ''!r}")
+
+    def test_i18n_table_defaults_fallback_and_static_messages(self) -> None:
+        from agentbus import i18n
+        from agentbus.commands import ls as ls_mod
+
+        self.assertTrue(i18n.STRINGS)
+        import string as _string
+
+        for key, entry in i18n.STRINGS.items():
+            self.assertEqual(set(entry), {"en", "zh"}, key)
+            self.assertTrue(entry["en"], key)
+            self.assertTrue(entry["zh"], key)
+            fields = {}
+            for lang_code in ("en", "zh"):
+                fields[lang_code] = {
+                    f.split(".", 1)[0].split("[", 1)[0]
+                    for _, f, _, _ in _string.Formatter().parse(entry[lang_code])
+                    if f is not None
+                }
+            self.assertEqual(fields["en"], fields["zh"], key)
+        saved = os.environ.pop("AGENTBUS_LANG", None)
+        try:
+            self.assertEqual(i18n.current_lang(), "en")
+            en_title = i18n.t("notify.wake_unconsumed.title", project="demo")
+            self.assertEqual(en_title, "agentbus [demo] WAKE_UNCONSUMED")
+            os.environ["AGENTBUS_LANG"] = "zh"
+            self.assertEqual(i18n.current_lang(), "zh")
+            zh_title = i18n.t("notify.wake_unconsumed.title", project="demo")
+            self.assertIn("唤醒", zh_title)
+            self.assertNotEqual(en_title, zh_title)
+            frame_zh = ls_mod._watch_frame([], now=0, interval=3.0, all_projects=True)
+            self.assertIn("只读，按 Ctrl-C 退出", frame_zh)
+            self.assertIn("所有项目", frame_zh)
+            os.environ["AGENTBUS_LANG"] = "fr"
+            self.assertEqual(i18n.current_lang(), "en")
+            self.assertEqual(i18n.t("notify.wake_unconsumed.title", project="demo"), en_title)
+            self.assertEqual(i18n.t("notify.wake_unconsumed.title", lang="xx", project="demo"), en_title)
+        finally:
+            os.environ.pop("AGENTBUS_LANG", None)
+            if saved is not None:
+                os.environ["AGENTBUS_LANG"] = saved
+
+    def test_i18n_zh_why_and_notifications_but_json_and_wake_payload_unchanged(self) -> None:
+        from unittest import mock
+        from agentbus.store import build_wake_payload
+        from agentbus.wake import format_wake_message
+
+        repo = _init_git_repo(self.root / "langproj")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        prompt = self.root / "lang.md"
+        prompt.write_text("Language test\n", encoding="utf-8")
+        d = json.loads(
+            self.run_cli("dispatch", "--to", "pull", "--from", "codex:tlang", "--prompt-file", str(prompt), cwd=repo).stdout
+        )
+        c = json.loads(self.run_cli("claim", "--run", d["run_id"], "--agent", "w", "--json", cwd=repo).stdout)
+        done = self.run_cli(
+            "done", "--token", c["attempt_token"], "--run", d["run_id"], "--status", "succeeded",
+            "--summary", "lang done", cwd=repo,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.wait_for(lambda: len(self.read_wakes()) == 1)
+        self.consume_queued_wakes()
+        self.assertEqual(self.run_cli("accept", "--run", d["run_id"], "--note", "ok", cwd=repo).returncode, 0)
+
+        en_why = self.run_cli("why", d["run_id"], cwd=repo, env_extra={"AGENTBUS_LANG": "en"})
+        zh_why = self.run_cli("why", d["run_id"], cwd=repo, env_extra={"AGENTBUS_LANG": "zh"})
+        self.assertEqual(en_why.returncode, 0, en_why.stderr)
+        self.assertEqual(zh_why.returncode, 0, zh_why.stderr)
+        self.assertIn("was accepted by the planner", en_why.stdout)
+        self.assertIn("结果已被规划者验收", zh_why.stdout)
+        self.assertIn("已结束", zh_why.stdout)
+        self.assertNotIn("结果已被规划者验收", en_why.stdout)
+
+        def why_json(lang: str) -> str:
+            with mock.patch.object(__import__("time"), "time", return_value=1_700_000_000):
+                res = self.invoke_main(
+                    "why", d["run_id"], "--json", cwd=repo,
+                    env_extra={"AGENTBUS_LANG": lang, "AGENTBUS_NO_NOTIFY": "1"},
+                )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return res.stdout
+
+        js_en, js_zh = why_json("en"), why_json("zh")
+        self.assertEqual(js_en, js_zh)
+        parsed = json.loads(js_zh)
+        self.assertTrue(any("was accepted by the planner" in r for r in parsed["diagnosis"]["reasons"]))
+        self.assertFalse(any("结果已被规划者验收" in r for r in parsed["diagnosis"]["reasons"]))
+        # ls --json is also independent of language.
+        ls_en = self.run_cli("ls", "--json", cwd=repo, env_extra={"AGENTBUS_LANG": "en"}).stdout
+        ls_zh = self.run_cli("ls", "--json", cwd=repo, env_extra={"AGENTBUS_LANG": "zh"}).stdout
+        self.assertEqual(ls_en, ls_zh)
+
+        # Wake payload + rendered wake message are byte-identical across languages.
+        run_row = {"run_id": "p-0001", "target_agent": "dsh", "auto_retries_used": 0, "max_auto_retries": 1}
+        att_row = {
+            "attempt_id": "p-0001-a1", "attempt_no": 1, "start_head_sha": "abc", "end_head_sha": "def",
+            "start_dirty_count": 0, "end_dirty_count": 1,
+        }
+
+        def wake_text(lang: str) -> tuple[str, str]:
+            saved = os.environ.get("AGENTBUS_LANG")
+            os.environ["AGENTBUS_LANG"] = lang
+            try:
+                payload = build_wake_payload(
+                    wake_id="wake-fixed", project_id="p", run_row=run_row, attempt_row=att_row,
+                    status="succeeded", failure_class=None, retryable=False, summary="s",
+                    commit_sha=None, evidence_path=None,
+                )
+                return json.dumps(payload, sort_keys=True, ensure_ascii=False), format_wake_message(payload)
+            finally:
+                if saved is None:
+                    os.environ.pop("AGENTBUS_LANG", None)
+                else:
+                    os.environ["AGENTBUS_LANG"] = saved
+
+        self.assertEqual(wake_text("en"), wake_text("zh"))
+
+        # Actual notification call path (pull dispatch) localizes title/body under zh.
+        repo2 = _init_git_repo(self.root / "langnotif")
+        self.assertEqual(self.run_cli("init", cwd=repo2).returncode, 0)
+        with mock.patch("agentbus.commands.dispatch.notify") as m_notify:
+            res = self.invoke_main(
+                "dispatch", "--to", "pull", "--from", "codex:tn", "--prompt-file", str(prompt), cwd=repo2,
+                env_extra={"AGENTBUS_LANG": "zh"},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            m_notify.assert_called_once()
+            title, body = m_notify.call_args[0]
+            self.assertIn("新的 pull 任务", title)
+            self.assertIn("已排队", body)
+            self.assertIn("agentbus claim --project langnotif", body)
 
     def test_credential_audit_cookie_and_secret_never_leak(self) -> None:
         from unittest import mock
