@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from ..agents import AgentsConfigError, SpawnAdapter, load_agents_config, render_argv
-from ..config import ensure_private_dir, project_logs_dir, write_private_file
+from ..config import ensure_private_dir, project_dir, project_logs_dir, write_private_file
+from ..dsh_sessions import find_agent_preset_event
 from ..events import TERMINAL_ATTEMPT_STATES, log_event
 from ..gitinfo import snapshot_git
 from ..runtime import resolve_binary
@@ -48,17 +49,24 @@ def build_dsh_argv(
     project_root: Path,
     git_common_dir: Path,
     dsh_session_id: str | None,
+    state_dir: Path | None = None,
 ) -> tuple[list[str], list[str]]:
     """
     Render the declarative `spawn` adapter template into the real DSH argv.
 
-    Kind `dsh-headless` adds the required `--add-dir` entries (project root, plus
-    git common dir when it lives outside the root) and `--session-id` before the
-    trailing `-` stdin sentinel when the template did not already include them.
+    Kind `dsh-headless` adds the required `--add-dir` entries (project root, the
+    agentbus per-project state dir so the worker can run `agentbus done` and
+    write logs, plus git common dir when it lives outside the root) and
+    `--session-id` before the trailing `-` stdin sentinel when the template did
+    not already include them.
     """
     if adapter.kind != "dsh-headless":
         raise ValueError(f"unsupported dsh spawn adapter kind: {adapter.kind!r}")
     add_dirs = [str(project_root)]
+    if state_dir is not None:
+        state_str = str(state_dir)
+        if state_str not in add_dirs:
+            add_dirs.append(state_str)
     common_str = str(git_common_dir)
     try:
         git_common_dir.relative_to(project_root)
@@ -257,7 +265,7 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
 
         now = int(time.time())
 
-        def _fail_spawn(summary: str, cause: str) -> int:
+        def _fail_spawn(summary: str, cause: str, failure_class: str = "unknown") -> int:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             conn.execute("BEGIN IMMEDIATE")
@@ -267,7 +275,7 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
                 run_id=run_row["run_id"],
                 attempt_id=attempt_id,
                 status="failed",
-                failure_class="unknown",
+                failure_class=failure_class,
                 retryable=False,
                 summary=summary,
                 actor="dsh",
@@ -278,6 +286,24 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
             kickstart_reaper()
             drain_outbox_for_project(project_id, proj.config.get("codex_bin"))
             return 1
+
+        target_session = run_row["dsh_session_id"]
+        if target_session:
+            try:
+                preset_event = find_agent_preset_event(target_session)
+            except RuntimeError as exc:
+                return _fail_spawn(
+                    f"cannot verify ownership of DSH session '{target_session}' at spawn time: {exc}",
+                    "session_preset_check_failed",
+                )
+            if preset_event is not None:
+                return _fail_spawn(
+                    f"DSH session '{target_session}' records agent-preset/selected "
+                    f"(preset={preset_event.get('agentPreset')!r}); the one-shot headless runner refuses it "
+                    "permanently. Not retrying spawn: use pull or host mode manually.",
+                    "session_preset_locked",
+                    failure_class="session_preset_locked",
+                )
 
         try:
             agents_cfg = load_agents_config()
@@ -318,6 +344,7 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
                 project_root=proj.root_path,
                 git_common_dir=proj.git_common_dir,
                 dsh_session_id=run_row["dsh_session_id"],
+                state_dir=project_dir(project_id),
             )
         except (AgentsConfigError, ValueError) as exc:
             return _fail_spawn(f"failed to render spawn adapter command: {exc}", "spawn_adapter_invalid")
@@ -358,6 +385,7 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
             SET status = 'running',
                 start_head_sha = ?,
                 start_dirty_count = ?,
+                start_porcelain = ?,
                 cmd_path = ?,
                 stdout_path = ?,
                 stderr_path = ?,
@@ -369,6 +397,7 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
             (
                 start_snap.head_sha,
                 start_snap.dirty_count,
+                start_snap.porcelain,
                 str(cmd_path),
                 str(stdout_path),
                 str(stderr_path),

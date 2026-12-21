@@ -1,0 +1,449 @@
+from __future__ import annotations
+
+import argparse
+import shlex
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from ..adapters import dsh_host
+from ..adapters.dsh import build_dsh_prompt, spawn_dsh_wrapper_detached
+from ..config import project_logs_dir, project_prompts_dir, write_private_file
+from ..events import derive_run_status, log_event
+from ..explain import _fmt_ts, _print_json
+from ..gitinfo import snapshot_git
+from ..notify import notify
+from ..preflight import PreflightError, run_dispatch_preflight
+from ..reaper import kickstart_reaper
+from ..registry import resolve_project
+from ..store import connect_bus, make_attempt_token, next_run_id
+from ..wake import drain_outbox_for_project
+
+
+def _cmd_dispatch(args: argparse.Namespace) -> int:
+    cwd = Path.cwd()
+    proj = resolve_project(cwd, args.project)
+    prompt_file = Path(args.prompt_file).expanduser().resolve()
+
+    plan = run_dispatch_preflight(
+        project=proj,
+        cwd=cwd,
+        target_agent=args.to,
+        prompt_file=prompt_file,
+        caller_raw=args.caller,
+        model=args.model,
+        profile=args.profile,
+        dsh_session_id=args.session_id,
+        approval_policy=args.approval_policy,
+        permission_mode=args.permission_mode,
+        lease_raw=args.lease,
+        queue_timeout_raw=args.queue_timeout,
+        verify_cmd=args.verify,
+        verify_timeout_raw=args.verify_timeout,
+        max_retries_override=args.max_retries,
+        mode=args.mode,
+        check_live_codex=True,
+    )
+    mode = plan.dispatch_mode
+
+    if args.dry_run:
+        dry: dict[str, Any] = {
+            "ok": True,
+            "dry_run": True,
+            "project_id": proj.project_id,
+            "target_agent": plan.target_agent,
+            "requested_mode": plan.requested_mode,
+            "dispatch_mode": plan.dispatch_mode,
+            "degraded": plan.degraded,
+            "warnings": list(plan.warnings),
+            "caller": f"{plan.caller_agent}:{plan.caller_session_id}",
+            "lease_s": plan.lease_s,
+            "queue_timeout_s": plan.queue_timeout_s,
+            "verify_cmd": plan.verify_cmd,
+            "agents_source": plan.agents_source,
+        }
+        if mode == "spawn":
+            assert plan.spawn_command is not None
+            dry["spawn_command"] = plan.spawn_command
+            dry["spawn_command_shell"] = shlex.join(plan.spawn_command)
+            dry["cwd"] = str(proj.root_path)
+            dry["stdin_prompt_file"] = str(prompt_file)
+        elif mode == "host":
+            dry["host_adapter"] = "dsh-host"
+            dry["host_session_id"] = plan.host_session
+            dry["host_request"] = {
+                "endpoint": "POST /api/session/prompt",
+                "session_id": plan.host_session,
+                "mode": "queue",
+            }
+            dry["attempt_token_embedded_in_prompt"] = True
+            dry["note"] = (
+                "best-effort: any host delivery failure degrades to notification + "
+                "printed pasteable prompt text"
+            )
+        else:
+            dry["claim_command"] = f"agentbus claim --project {proj.project_id} --agent <your-agent>"
+            dry["notify"] = f"agentbus [{proj.project_id}] new pull task"
+        _print_json(dry)
+        return 0
+
+    now = int(time.time())
+    caller_ident = f"{plan.caller_agent}:{plan.caller_session_id}"
+    queued_until: int | None = None
+    lease_until: int | None = None
+    host_session = plan.host_session
+    session_id_for_run = host_session if mode == "host" else plan.dsh_session_id
+
+    conn = connect_bus(proj.project_id)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if args.retry_of:
+                parent = conn.execute("SELECT run_id FROM runs WHERE run_id = ?", (args.retry_of,)).fetchone()
+                if parent is None:
+                    raise PreflightError(
+                        "parent_run_not_found",
+                        f"--retry-of run '{args.retry_of}' does not exist in project '{proj.project_id}'",
+                    )
+
+            # Runs whose WAITING_PLANNER view is cleared by this planner activity.
+            cleared_waiting: list[tuple[str, str | None]] = []
+            prior_open = conn.execute(
+                """
+                SELECT * FROM runs
+                WHERE caller_agent = ? AND caller_session_id = ? AND state != 'cancelled'
+                  AND active_attempt_id IS NOT NULL
+                """,
+                (plan.caller_agent, plan.caller_session_id),
+            ).fetchall()
+            for prior in prior_open:
+                if derive_run_status(conn, prior, now=now)["waiting_planner"]:
+                    cleared_waiting.append((prior["run_id"], prior["active_attempt_id"]))
+
+            run_id = next_run_id(conn, proj.project_id)
+            attempt_id = f"{run_id}-a1"
+            attempt_token = make_attempt_token(attempt_id)
+            stored_prompt = project_prompts_dir(proj.project_id) / f"{run_id}.md"
+            write_private_file(stored_prompt, plan.prompt_text)
+
+            if mode == "host":
+                lease_until = now + int(plan.lease_s)
+                initial_state = "running"
+            else:
+                queued_until = now + int(plan.queue_timeout_s)
+                initial_state = "queued"
+
+            conn.execute(
+                """
+                INSERT INTO runs (
+                  run_id, project_id, caller_agent, caller_session_id, caller_cwd,
+                  target_agent, target_profile, target_model, dsh_session_id,
+                  permission_mode, approval_policy, prompt_path,
+                  verify_cmd, verify_timeout_s, lease_s, queue_timeout_s, planner_grace_s,
+                  max_auto_retries, auto_retries_used, state, active_attempt_id,
+                  parent_run_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    proj.project_id,
+                    plan.caller_agent,
+                    plan.caller_session_id,
+                    plan.caller_cwd,
+                    plan.target_agent,
+                    plan.target_profile,
+                    plan.target_model,
+                    session_id_for_run,
+                    plan.permission_mode,
+                    plan.approval_policy,
+                    str(stored_prompt),
+                    plan.verify_cmd,
+                    plan.verify_timeout_s,
+                    plan.lease_s,
+                    plan.queue_timeout_s,
+                    plan.planner_grace_s,
+                    plan.max_auto_retries,
+                    initial_state,
+                    attempt_id,
+                    args.retry_of,
+                    now,
+                    now,
+                ),
+            )
+            started_snap = None
+            if mode == "host":
+                started_snap = snapshot_git(proj.root_path)
+                conn.execute(
+                    """
+                    INSERT INTO attempts (
+                      attempt_id, attempt_token, run_id, attempt_no, dispatch_mode,
+                      worker_agent, worker_session_id, start_head_sha, start_dirty_count,
+                      start_porcelain, status, started_at, lease_until, claimed_at_ns
+                    ) VALUES (?, ?, ?, 1, 'host', ?, ?, ?, ?, ?, 'running', ?, ?, ?)
+                    """,
+                    (
+                        attempt_id,
+                        attempt_token,
+                        run_id,
+                        plan.target_agent,
+                        host_session,
+                        started_snap.head_sha,
+                        started_snap.dirty_count,
+                        started_snap.porcelain,
+                        now,
+                        lease_until,
+                        time.time_ns(),
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO attempts (
+                      attempt_id, attempt_token, run_id, attempt_no, dispatch_mode,
+                      worker_agent, status, queued_until
+                    ) VALUES (?, ?, ?, 1, ?, ?, 'queued', ?)
+                    """,
+                    (attempt_id, attempt_token, run_id, mode, plan.target_agent, queued_until),
+                )
+
+            log_event(
+                conn,
+                kind="run_dispatched",
+                run_id=run_id,
+                actor=caller_ident,
+                data={
+                    "target_agent": plan.target_agent,
+                    "dispatch_mode": mode,
+                    "caller": caller_ident,
+                    "prompt_path": str(stored_prompt),
+                    "lease_s": plan.lease_s,
+                    "queue_timeout_s": plan.queue_timeout_s,
+                    "verify_cmd": plan.verify_cmd,
+                    "verify_timeout_s": plan.verify_timeout_s,
+                    "planner_grace_s": plan.planner_grace_s,
+                    "max_auto_retries": plan.max_auto_retries,
+                    "parent_run_id": args.retry_of,
+                    "queued_until": queued_until,
+                    "target_profile": plan.target_profile,
+                    "approval_policy": plan.approval_policy,
+                    "permission_mode": plan.permission_mode,
+                    "requested_mode": plan.requested_mode,
+                    "degraded": plan.degraded,
+                    "target_session_id": host_session if mode == "host" else None,
+                },
+                ts=now,
+            )
+            if mode == "host":
+                assert started_snap is not None
+                log_event(
+                    conn,
+                    kind="attempt_started",
+                    run_id=run_id,
+                    attempt_id=attempt_id,
+                    actor=f"{plan.target_agent}:host",
+                    data={
+                        "attempt_no": 1,
+                        "worker_agent": plan.target_agent,
+                        "worker_session_id": host_session,
+                        "via": "host",
+                        "lease_until": lease_until,
+                        "start_head_sha": started_snap.head_sha,
+                        "start_dirty_count": started_snap.dirty_count,
+                    },
+                    ts=now,
+                )
+            else:
+                log_event(
+                    conn,
+                    kind="attempt_queued",
+                    run_id=run_id,
+                    attempt_id=attempt_id,
+                    actor="agentbus",
+                    data={
+                        "attempt_no": 1,
+                        "dispatch_mode": mode,
+                        "worker_agent": plan.target_agent,
+                        "queued_until": queued_until,
+                        "queue_timeout_s": plan.queue_timeout_s,
+                        "reason": "dispatch",
+                    },
+                    ts=now,
+                )
+            log_event(
+                conn,
+                kind="planner_activity",
+                run_id=run_id,
+                actor=caller_ident,
+                data={"new_run_id": run_id, "target_agent": plan.target_agent, "dispatch_mode": mode},
+                ts=now,
+            )
+            for old_run_id, old_attempt_id in cleared_waiting:
+                log_event(
+                    conn,
+                    kind="planner_wait_cleared",
+                    run_id=old_run_id,
+                    attempt_id=old_attempt_id,
+                    actor=caller_ident,
+                    data={"by_run_id": run_id},
+                    ts=now,
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+
+    spawn_wrapper_pid: int | None = None
+    host_out: dict[str, Any] | None = None
+    if mode == "spawn":
+        spawn_wrapper_pid = spawn_dsh_wrapper_detached(proj.project_id, attempt_id)
+    elif mode == "host":
+        assert host_session is not None
+        full_prompt = build_dsh_prompt(
+            original_prompt=plan.prompt_text,
+            project_id=proj.project_id,
+            run_id=run_id,
+            attempt_id=attempt_id,
+            attempt_token=attempt_token,
+            work_dir=proj.root_path,
+        )
+        fallback_path = project_logs_dir(proj.project_id) / f"{attempt_id}.host_prompt.txt"
+        write_private_file(fallback_path, full_prompt)
+        sent_result = None
+        err_kind = "unexpected"
+        err_detail = ""
+        try:
+            sent_result = dsh_host.send_prompt(host_session, full_prompt)
+        except Exception as exc:  # adapter contract says never raise; guard the happy path anyway
+            err_detail = str(exc)[:200]
+        if sent_result is not None and sent_result.ok:
+            host_delivery = "sent"
+            event_data: dict[str, Any] = {
+                "session_id": host_session,
+                "kind": sent_result.kind,
+                "detail": sent_result.detail,
+                "port": (sent_result.diagnostics or {}).get("port"),
+            }
+            host_event = "host_prompt_sent"
+        else:
+            if sent_result is not None:
+                err_kind, err_detail = sent_result.kind, sent_result.detail
+            host_delivery = "fallback"
+            event_data = {
+                "session_id": host_session,
+                "kind": err_kind,
+                "detail": err_detail,
+                "fallback_path": str(fallback_path),
+            }
+            host_event = "host_prompt_failed"
+        conn = connect_bus(proj.project_id)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            log_event(
+                conn,
+                kind=host_event,
+                run_id=run_id,
+                attempt_id=attempt_id,
+                actor="host",
+                data=event_data,
+                ts=int(time.time()),
+            )
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+        host_out = {
+            "host_session_id": host_session,
+            "host_delivery": host_delivery,
+            "fallback_prompt_path": str(fallback_path),
+        }
+        if host_delivery == "fallback":
+            host_out["host_failure_kind"] = err_kind
+            notify(
+                f"agentbus [{proj.project_id}] HOST FALLBACK",
+                f"{run_id}: DSH host delivery failed ({err_kind}); paste prompt from {fallback_path} into session {host_session}",
+            )
+            fallback_text = (
+                sent_result.fallback_text
+                if sent_result is not None and sent_result.fallback_text
+                else full_prompt
+            )
+            print(
+                f"\n[agentbus] DSH host delivery failed ({err_kind}: {err_detail}).",
+                file=sys.stderr,
+            )
+            print(
+                f"[agentbus] run {run_id} is running with its attempt token embedded; "
+                f"paste this into DSH session {host_session}:\n{fallback_text}\n",
+                file=sys.stderr,
+            )
+    else:
+        notify(
+            f"agentbus [{proj.project_id}] new pull task",
+            f"{run_id} queued (run `agentbus claim --project {proj.project_id} --run {run_id}`)",
+        )
+
+    kickstart_reaper()
+    drain_outbox_for_project(proj.project_id, proj.config.get("codex_bin"))
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "project_id": proj.project_id,
+        "run_id": run_id,
+        "attempt_id": attempt_id,
+        "requested_mode": plan.requested_mode,
+        "dispatch_mode": mode,
+        "degraded": plan.degraded,
+        "target_agent": plan.target_agent,
+        "target_profile": plan.target_profile,
+        "caller": f"{plan.caller_agent}:{plan.caller_session_id}",
+        "lease_s": plan.lease_s,
+        "queue_timeout_s": plan.queue_timeout_s,
+        "queued_until": queued_until,
+        "verify_cmd": plan.verify_cmd,
+        "state": "running" if mode == "host" else "queued",
+    }
+    if plan.warnings:
+        out["warnings"] = list(plan.warnings)
+    if mode == "spawn":
+        out["spawn_wrapper_pid"] = spawn_wrapper_pid
+        out["permission_mode"] = plan.permission_mode
+        out["approval_policy"] = plan.approval_policy
+    elif mode == "host":
+        out["lease_until"] = lease_until
+        out["lease_until_local"] = _fmt_ts(lease_until)
+        out["note"] = (
+            "host delivery is best-effort; on any failure the fallback prompt text is printed to stderr "
+            "and saved at fallback_prompt_path"
+        )
+        if host_out:
+            out.update(host_out)
+    else:
+        out["claim_command"] = f"agentbus claim --project {proj.project_id} --run {run_id} --agent <your-agent>"
+        out["note"] = "pull mode requires manual trigger in the target window"
+    _print_json(out)
+    return 0
+
+
+def register(sub) -> None:
+    p = sub.add_parser("dispatch", help="Preflight and dispatch a task to an agent or pull mode.")
+    p.add_argument("--to", required=True, help="Target agent id (e.g. dsh) or 'pull' for manual claim.")
+    p.add_argument("--mode", choices=("pull", "spawn", "host"), help="Override the agent's configured mode (pull is default).")
+    p.add_argument("--prompt-file", required=True, help="Path to markdown/text task prompt.")
+    p.add_argument("--from", dest="caller", help="Caller session, e.g. codex:<thread-uuid> (auto-detects CODEX_THREAD_ID / AGENTBUS_CALLER).")
+    p.add_argument("--model", help="Rejected for dsh (headless CLI has no --model flag).")
+    p.add_argument("--profile", help="DSH profile (must match pinned profile).")
+    p.add_argument("--session", "--session-id", dest="session_id", help="Target DSH session ID (host: injected into it; spawn: adopted headless session).")
+    p.add_argument("--permission-mode", help="DSH permission preset (default: workspace-write).")
+    p.add_argument("--approval-policy", choices=("ask", "never"), help="DSH approval policy.")
+    p.add_argument("--lease", help="Override lease duration (e.g. 30m).")
+    p.add_argument("--queue-timeout", help="Override QUEUED deadline (e.g. 10m, 600).")
+    p.add_argument("--verify", help="Optional shell command run asynchronously after done --status succeeded.")
+    p.add_argument("--verify-timeout", help="Override verify timeout duration (e.g. 10m).")
+    p.add_argument("--max-retries", type=int, help="Override max auto-retries.")
+    p.add_argument("--retry-of", help="Link this run to a prior run ID.")
+    p.add_argument("--dry-run", action="store_true", help="Run preflight and print the exact command(s) without creating a run.")
+    p.add_argument("--project", help="Explicit project ID override.")
+    p.set_defaults(func=_cmd_dispatch)

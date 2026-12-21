@@ -141,11 +141,19 @@ def _complete_timing_out_attempt(
     if att["dispatch_mode"] == "spawn" and att["worker_pid"] and is_pid_alive(att["worker_pid"]):
         kill_process_group(att["worker_pid"])
     end_snap = snapshot_git(proj.root_path)
-    clean_for_retry = (
-        att["dispatch_mode"] == "spawn"
-        and spawn_workers
-        and att["start_head_sha"] == end_snap.head_sha
-        and att["start_dirty_count"] == end_snap.dirty_count
+    start_porcelain = att["start_porcelain"]
+    if start_porcelain is not None:
+        workspace_unchanged = (
+            att["start_head_sha"] == end_snap.head_sha and start_porcelain == end_snap.porcelain
+        )
+    else:
+        # Legacy rows migrated from schema versions without the porcelain snapshot.
+        workspace_unchanged = (
+            att["start_head_sha"] == end_snap.head_sha
+            and att["start_dirty_count"] == end_snap.dirty_count
+        )
+    snapshot_unchanged_for_retry = (
+        att["dispatch_mode"] == "spawn" and spawn_workers and workspace_unchanged
     )
 
     conn.execute("BEGIN IMMEDIATE")
@@ -163,7 +171,7 @@ def _complete_timing_out_attempt(
             return
 
         retries_left = int(fresh_run["auto_retries_used"]) < int(fresh_run["max_auto_retries"])
-        if clean_for_retry and retries_left:
+        if snapshot_unchanged_for_retry and retries_left:
             max_no = conn.execute(
                 "SELECT COALESCE(MAX(attempt_no), 0) AS m FROM attempts WHERE run_id = ?", (run_id,)
             ).fetchone()["m"]
@@ -171,7 +179,9 @@ def _complete_timing_out_attempt(
             new_aid = f"{run_id}-a{new_no}"
             new_token = make_attempt_token(new_aid)
             queued_until = ts + int(fresh_run["queue_timeout_s"])
-            retry_summary = "lease expired on clean workspace; auto-retrying"
+            retry_summary = (
+                "lease expired with unchanged workspace snapshot (HEAD + status --porcelain); auto-retrying"
+            )
             cur = conn.execute(
                 """
                 UPDATE attempts
@@ -265,10 +275,7 @@ def _complete_timing_out_attempt(
             f"dirty {fresh_att['start_dirty_count']}->{end_snap.dirty_count}"
         )
         if fresh_att["dispatch_mode"] == "spawn" and retries_left:
-            if (
-                fresh_att["start_head_sha"] != end_snap.head_sha
-                or fresh_att["start_dirty_count"] != end_snap.dirty_count
-            ):
+            if not workspace_unchanged:
                 extra += " (skipped auto-retry because workspace changed)"
             elif not spawn_workers:
                 extra += " (auto-retry disabled by --no-spawn)"
@@ -276,7 +283,12 @@ def _complete_timing_out_attempt(
             "UPDATE attempts SET end_head_sha = ?, end_dirty_count = ? WHERE attempt_id = ?",
             (end_snap.head_sha, end_snap.dirty_count, attempt_id),
         )
-        fclass = "spawn_timeout" if fresh_att["dispatch_mode"] == "spawn" else "pull_timeout"
+        if fresh_att["dispatch_mode"] == "spawn":
+            fclass = "spawn_timeout"
+        elif fresh_att["dispatch_mode"] == "host":
+            fclass = "host_timeout"
+        else:
+            fclass = "pull_timeout"
         enq, _ = enqueue_wake_in_tx(
             conn,
             project_id=proj.project_id,
@@ -300,10 +312,10 @@ def _complete_timing_out_attempt(
 
     if enq:
         stats["timeouts"] += 1
-        if fresh_att["dispatch_mode"] == "pull":
+        if fresh_att["dispatch_mode"] in ("pull", "host"):
             notify(
                 f"agentbus [{proj.project_id}] TIMEOUT",
-                f"{run_id}: pull lease expired; wake queued for planner",
+                f"{run_id}: {fresh_att['dispatch_mode']} lease expired; wake queued for planner",
             )
 
 

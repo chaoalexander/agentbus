@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,6 +77,44 @@ def resolve_codex_bin(
             return cand, notes
         notes.append(f"{cand}: unsupported ({reason})")
     return None, notes
+
+
+def codex_wake_consumer() -> str | None:
+    """
+    Detect a running Codex consumer that drains `queue_1.sqlite` itself:
+      - "desktop": Codex Desktop / ChatGPT.app bundled app-server
+      - "daemon":  any other codex app-server / daemon process
+
+    When one is running, `codex queue --resume` still exits 0 with a resume
+    warning, but the queued message is picked up automatically -> RESUME_INFO
+    instead of RESUME_WARN. Env override `AGENTBUS_CODEX_WAKE_CONSUMER` is for
+    deterministic tests ("none"/"desktop"/"daemon").
+    """
+    override = os.environ.get("AGENTBUS_CODEX_WAKE_CONSUMER")
+    if override is not None:
+        val = override.strip().lower()
+        return None if val in ("", "none", "0", "false", "off", "no") else val
+    try:
+        res = subprocess.run(
+            ["ps", "-axo", "command="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        return None
+    for line in res.stdout.splitlines():
+        low = line.lower()
+        if "codex" not in low:
+            continue
+        if "app-server" in low:
+            if any(marker in low for marker in ("codexcli.app/", "/chatgpt.app/", "codex framework", "codex.app/")):
+                return "desktop"
+            return "daemon"
+        if "daemon" in low:
+            return "daemon"
+    return None
 
 
 def send_with_adapter(

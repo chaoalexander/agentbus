@@ -102,7 +102,7 @@ def _check_agents(add, cfg: AgentsConfig, probe_cfg: dict[str, Any]) -> None:
                 "agents",
                 f"{agent_id}.spawn",
                 "warn" if is_warn else "ok",
-                f"spawn adapter not configured for '{agent_id}' (pull-only; spawn requests degrade to pull)"
+                f"spawn adapter not configured for '{agent_id}' (spawn requests degrade to pull)"
                 + ("; mode='spawn' therefore degrades" if is_warn else ""),
                 "declare [agents.<id>.spawn] in agents.toml or use pull mode" if is_warn else None,
             )
@@ -129,6 +129,15 @@ def _check_agents(add, cfg: AgentsConfig, probe_cfg: dict[str, Any]) -> None:
                         f"{codex_bin} supports the declared codex-queue probe",
                         data={"bin": codex_bin},
                     )
+            elif spec.send.kind == "dsh-host":
+                add(
+                    "agents",
+                    f"{agent_id}.send",
+                    "ok",
+                    "dsh-host send adapter declared (optional, best-effort: random local port + derived cookie; "
+                    "any failure degrades to notification + pasteable text)",
+                    data={"kind": "dsh-host"},
+                )
             else:
                 add(
                     "agents",

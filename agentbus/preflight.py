@@ -5,10 +5,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .adapters import dsh_host
 from .adapters.codex import resolve_codex_bin
 from .adapters.dsh import build_dsh_argv, resolve_dsh_bin, verify_dsh_profile
 from .agents import AgentsConfig, AgentsConfigError, load_agents_config
-from .config import parse_duration
+from .config import parse_duration, project_dir
+from .dsh_sessions import find_agent_preset_event
 from .registry import ProjectRecord
 
 SUPPORTED_CALLERS = ("codex",)
@@ -57,6 +59,7 @@ class DispatchPlan:
     dsh_bin: str | None
     spawn_command: list[str] | None = None
     agents_source: str = "builtin"
+    host_session: str | None = None
 
 
 def parse_caller(raw_caller: str | None) -> tuple[str, str]:
@@ -97,6 +100,29 @@ def parse_caller(raw_caller: str | None) -> tuple[str, str]:
             fix_command="use --from codex:<thread-uuid>",
         )
     return agent, sid
+
+
+def _norm_cwd(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        return os.path.realpath(os.path.expanduser(text))
+    except OSError:
+        return os.path.normpath(text)
+
+
+def _session_candidate(item: dict[str, Any]) -> dict[str, Any]:
+    projections = item.get("projections") if isinstance(item.get("projections"), dict) else {}
+    values = projections.get("values") if isinstance(projections.get("values"), dict) else {}
+    return {
+        "session_id": item.get("sessionId"),
+        "cwd": item.get("cwd"),
+        "title": values.get("title") if isinstance(values, dict) else None,
+        "running": bool(item.get("running")),
+        "blank": bool(item.get("blank")),
+        "updated_at": item.get("updatedAt"),
+    }
 
 
 def _load_agents_or_raise() -> AgentsConfig:
@@ -140,10 +166,10 @@ def run_dispatch_preflight(
             fix_command=f"agentbus dispatch --to pull --prompt-file {prompt_file}",
             details={"supported_targets": supported_targets},
         )
-    if mode is not None and mode.strip().lower() not in ("pull", "spawn"):
+    if mode is not None and mode.strip().lower() not in ("pull", "spawn", "host"):
         raise PreflightError(
             "invalid_mode",
-            f"invalid --mode {mode!r}; supported: pull, spawn",
+            f"invalid --mode {mode!r}; supported: pull, spawn, host",
             fix_command=f"agentbus dispatch --to {target} --mode pull --prompt-file {prompt_file}",
         )
 
@@ -211,6 +237,13 @@ def run_dispatch_preflight(
                 "degraded to pull mode (manual claim)"
             )
             warnings.append(degraded)
+        elif requested_mode == "host" and (spec.send is None or spec.send.kind != "dsh-host"):
+            dispatch_mode = "pull"
+            degraded = (
+                f"host send adapter (kind = 'dsh-host') for '{target}' is not configured in {agents_cfg.source}; "
+                "degraded to pull mode (manual claim)"
+            )
+            warnings.append(degraded)
         else:
             dispatch_mode = requested_mode
 
@@ -241,6 +274,7 @@ def run_dispatch_preflight(
     eff_perm: str | None = None
     eff_approval: str | None = None
     spawn_command: list[str] | None = None
+    host_session: str | None = None
 
     if dispatch_mode == "spawn":
         spec = agents_cfg.get(target)
@@ -308,9 +342,117 @@ def run_dispatch_preflight(
                 project_root=project.root_path,
                 git_common_dir=project.git_common_dir,
                 dsh_session_id=dsh_session_id,
+                state_dir=project_dir(project.project_id),
             )
         except (AgentsConfigError, ValueError) as exc:
             raise PreflightError("spawn_adapter_invalid", str(exc)) from exc
+        # One-way session ownership gate: once a DSH session has been messaged
+        # from GUI/Host it records agent-preset/selected and the headless
+        # one-shot runner permanently refuses it. Detect this before spawning
+        # and turn it into an explicit manual handoff (never retry).
+        if dsh_session_id:
+            try:
+                preset_event = find_agent_preset_event(dsh_session_id)
+            except RuntimeError as exc:
+                raise PreflightError(
+                    "session_preset_check_failed",
+                    f"cannot verify ownership of DSH session '{dsh_session_id}': {exc}",
+                    fix_command="check $DSH_HOME/sessions and zstd availability, or use --mode pull / --mode host manually",
+                    details={"session_id": dsh_session_id},
+                ) from exc
+            if preset_event is not None:
+                raise PreflightError(
+                    "session_preset_locked",
+                    (
+                        f"DSH session '{dsh_session_id}' records agent-preset/selected "
+                        f"(preset={preset_event.get('agentPreset')!r}); a session messaged from the GUI/Host is "
+                        "permanently owned by that preset and the one-shot headless runner refuses it. "
+                        "Do not retry spawn: use --mode pull or --mode host manually."
+                    ),
+                    fix_command=(
+                        f"agentbus dispatch --project {project.project_id} --to {target} --mode pull "
+                        f"--from {caller_agent}:{caller_session_id} --prompt-file {prompt_file}"
+                    ),
+                    details={"session_id": dsh_session_id, "preset_event": preset_event},
+                )
+    elif dispatch_mode == "host":
+        # Host mode injects the prompt (with attempt token embedded) into an
+        # existing desktop session via the optional dsh-host send adapter.
+        for name, value in (
+            ("--model", model),
+            ("--profile", profile),
+            ("--permission-mode", permission_mode),
+            ("--approval-policy", approval_policy),
+        ):
+            if value is not None:
+                raise PreflightError(
+                    "spawn_flag_unused",
+                    f"{name} is only valid when dispatch mode is spawn",
+                    fix_command="drop spawn-only flags for host mode (only --session and --lease apply)",
+                )
+        host_session = (dsh_session_id or "").strip() or None
+        if host_session is None:
+            listed = dsh_host.list_sessions()
+            if not listed.ok:
+                dispatch_mode = "pull"
+                degraded = (
+                    f"host session lookup failed for '{target}' ({listed.kind}: {listed.detail[:160]}); "
+                    "degraded to pull mode (manual claim)"
+                )
+                warnings.append(degraded)
+            else:
+                items = [
+                    it for it in (listed.diagnostics.get("items") or []) if isinstance(it, dict)
+                ]
+                target_cwd = _norm_cwd(project.root_path)
+                matches = [it for it in items if _norm_cwd(it.get("cwd")) == target_cwd]
+                if len(matches) == 1:
+                    host_session = str(matches[0].get("sessionId") or "").strip()
+                    if not host_session:
+                        raise PreflightError(
+                            "host_session_invalid",
+                            "matched DSH session entry has no sessionId",
+                            details={"candidate": _session_candidate(matches[0])},
+                        )
+                else:
+                    if matches:
+                        candidates = [_session_candidate(it) for it in matches]
+                        raise PreflightError(
+                            "host_session_ambiguous",
+                            (
+                                f"{len(matches)} DSH desktop sessions match cwd {project.root_path}; "
+                                "pass --session <SESSION_ID> explicitly (fail-closed)"
+                            ),
+                            fix_command=(
+                                f"agentbus dispatch --project {project.project_id} --to {target} --mode host "
+                                f"--session <SESSION_ID> --from {caller_agent}:{caller_session_id} "
+                                f"--prompt-file {prompt_file}"
+                            ),
+                            details={"cwd": str(project.root_path), "candidates": candidates},
+                        )
+                    recent = sorted(
+                        items,
+                        key=lambda it: int(it.get("updatedAt") or 0),
+                        reverse=True,
+                    )[:20]
+                    candidates = [_session_candidate(it) for it in recent]
+                    raise PreflightError(
+                        "host_session_not_found",
+                        (
+                            f"no DSH desktop session matches cwd {project.root_path}; pass --session <SESSION_ID> "
+                            "or use --mode pull (fail-closed)"
+                        ),
+                        fix_command=(
+                            f"agentbus dispatch --project {project.project_id} --to {target} --mode host "
+                            f"--session <SESSION_ID> --from {caller_agent}:{caller_session_id} "
+                            f"--prompt-file {prompt_file}"
+                        ),
+                        details={
+                            "cwd": str(project.root_path),
+                            "total_sessions": len(items),
+                            "candidates": candidates,
+                        },
+                    )
     else:
         # Pull mode: spawn-only flags are rejected instead of silently ignored.
         if profile is not None:
@@ -318,7 +460,7 @@ def run_dispatch_preflight(
             raise PreflightError(code, "--profile is only valid in spawn mode")
         if dsh_session_id is not None:
             code = "session_id_unused" if target == "pull" else "spawn_flag_unused"
-            raise PreflightError(code, "--session-id is only valid in spawn mode")
+            raise PreflightError(code, "--session is only valid in host or spawn mode")
         spawn_flag = next(
             (
                 (name, val)
@@ -363,4 +505,5 @@ def run_dispatch_preflight(
         dsh_bin=resolved_dsh,
         spawn_command=spawn_command,
         agents_source=agents_cfg.source,
+        host_session=host_session,
     )

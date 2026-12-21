@@ -81,6 +81,32 @@ def derive_run_status(
         ).fetchone()["c"]
     )
 
+    acc_ev = conn.execute(
+        "SELECT id, attempt_id, ts, actor, kind, data_json FROM events "
+        "WHERE run_id = ? AND kind IN ('run_accepted', 'run_rejected') ORDER BY id DESC LIMIT 1",
+        (run_id,),
+    ).fetchone()
+    acc_data: dict[str, Any] = {}
+    if acc_ev is not None:
+        try:
+            loaded = json.loads(acc_ev["data_json"] or "{}")
+            acc_data = loaded if isinstance(loaded, dict) else {}
+        except (TypeError, json.JSONDecodeError):
+            acc_data = {}
+    acceptance: str | None = None
+    acceptance_reason: str | None = None
+    acceptance_at: int | None = None
+    acceptance_applicable = (
+        run.get("state") in TERMINAL_RUN_STATES and run.get("state") != "cancelled"
+    )
+    if acceptance_applicable:
+        if acc_ev is not None and attempt is not None and acc_ev["attempt_id"] == attempt["attempt_id"]:
+            acceptance = "accepted" if acc_ev["kind"] == "run_accepted" else "rejected"
+            acceptance_reason = acc_data.get("reason")
+            acceptance_at = int(acc_ev["ts"])
+        else:
+            acceptance = "unaccepted"
+
     waiting_planner = False
     stalled = False
     stalled_alerted = False
@@ -114,7 +140,10 @@ def derive_run_status(
                 (caller_ident,),
             ).fetchone()
             cleared_by_activity = activity is not None and int(activity["id"]) > delivered_id
-            if not cleared_by_activity:
+            cleared_by_ack = (
+                acc_ev is not None and acc_ev["attempt_id"] == attempt["attempt_id"]
+            )
+            if not cleared_by_activity and not cleared_by_ack:
                 waiting_planner = True
                 wake_delivered_at = wake_row["sent_at"]
                 if wake_delivered_at is None and sent_ev is not None:
@@ -157,6 +186,8 @@ def derive_run_status(
         flags.append("OUTBOX_PENDING")
     if run.get("last_wake_warning"):
         flags.append("RESUME_WARN")
+    elif run.get("last_wake_info"):
+        flags.append("RESUME_INFO")
 
     return {
         "flags": flags,
@@ -170,4 +201,7 @@ def derive_run_status(
         "dead_outbox": dead_out,
         "manual_outbox": manual_out,
         "pending_outbox": pending_out,
+        "acceptance": acceptance,
+        "acceptance_reason": acceptance_reason,
+        "acceptance_at": acceptance_at,
     }

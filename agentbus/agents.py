@@ -12,9 +12,9 @@ from .config import agentbus_home
 
 _AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
-SUPPORTED_AGENT_MODES = ("pull", "spawn")
+SUPPORTED_AGENT_MODES = ("pull", "spawn", "host")
 SUPPORTED_SPAWN_KINDS = ("dsh-headless",)
-SUPPORTED_SEND_KINDS = ("codex-queue",)
+SUPPORTED_SEND_KINDS = ("codex-queue", "dsh-host")
 
 _SPAWN_FIELDS = frozenset(
     {"profile", "permission_mode", "approval_policy", "project_root", "git_common_dir", "session_id"}
@@ -57,6 +57,9 @@ args = [
   "--add-dir", "{project_root}",
   "-",
 ]
+
+[agents.dsh.send]
+kind = "dsh-host"
 """
 
 
@@ -179,8 +182,15 @@ def _parse_send(table: Any, where: str, source: str) -> SendAdapter:
         raise AgentsConfigError(
             f"{source}: {where}.kind {kind!r} is not supported; supported: {', '.join(SUPPORTED_SEND_KINDS)}"
         )
-    bin_spec = _expect_str(table.get("bin"), f"{where}.bin", source)
-    args = _expect_str_list(table.get("args"), f"{where}.args", source)
+    if kind == "codex-queue":
+        bin_spec = _expect_str(table.get("bin"), f"{where}.bin", source)
+        args = _expect_str_list(table.get("args"), f"{where}.args", source)
+    else:
+        raw_bin = table.get("bin", "")
+        if not isinstance(raw_bin, str):
+            raise AgentsConfigError(f"{source}: {where}.bin must be a string")
+        bin_spec = raw_bin.strip()
+        args = _expect_str_list(table.get("args", []), f"{where}.args", source)
     cwd_args = _expect_str_list(table.get("cwd_args", []), f"{where}.cwd_args", source)
     probe_args = _expect_str_list(table.get("probe_args", []), f"{where}.probe_args", source)
     probe_require = _expect_str_list(table.get("probe_require", []), f"{where}.probe_require", source)

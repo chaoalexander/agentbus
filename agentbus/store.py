@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS runs (
   planner_due_at    INTEGER,
   planner_notified  INTEGER NOT NULL DEFAULT 0,
   last_wake_warning TEXT,
+  last_wake_info    TEXT,
   parent_run_id     TEXT,
   created_at        INTEGER NOT NULL,
   updated_at        INTEGER NOT NULL
@@ -62,6 +63,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   worker_pid        INTEGER,
   start_head_sha    TEXT,
   start_dirty_count INTEGER,
+  start_porcelain   TEXT,
   end_head_sha      TEXT,
   end_dirty_count   INTEGER,
   verify_started    INTEGER NOT NULL DEFAULT 0,
@@ -142,11 +144,15 @@ def _migrate_bus(conn: sqlite3.Connection) -> None:
         run_cols = _table_columns(conn, "runs")
         if "queue_timeout_s" not in run_cols:
             conn.execute("ALTER TABLE runs ADD COLUMN queue_timeout_s INTEGER NOT NULL DEFAULT 3600")
+        if "last_wake_info" not in run_cols:
+            conn.execute("ALTER TABLE runs ADD COLUMN last_wake_info TEXT")
         att_cols = _table_columns(conn, "attempts")
         if "queued_until" not in att_cols:
             conn.execute("ALTER TABLE attempts ADD COLUMN queued_until INTEGER")
         if "claimed_at_ns" not in att_cols:
             conn.execute("ALTER TABLE attempts ADD COLUMN claimed_at_ns INTEGER")
+        if "start_porcelain" not in att_cols:
+            conn.execute("ALTER TABLE attempts ADD COLUMN start_porcelain TEXT")
 
         # Give pre-upgrade queued attempts a concrete deadline so nothing sits queued forever.
         conn.execute(

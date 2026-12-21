@@ -54,6 +54,8 @@ def _build_why_diagnosis(
     run_id = run["run_id"]
     state = run["state"]
     caller = f"{run['caller_agent']}:{run['caller_session_id']}"
+    acceptance = derived.get("acceptance")
+    acceptance_reason = derived.get("acceptance_reason")
 
     if derived["queue_expired"] and active_attempt is not None:
         reasons.append(
@@ -91,6 +93,10 @@ def _build_why_diagnosis(
             )
         actions.append(
             f"act as planner {caller}: agentbus dispatch --project {project_id} --retry-of {run_id} --prompt-file <fix.md>"
+        )
+        actions.append(f"or accept this result: agentbus accept --project {project_id} --run {run_id}")
+        actions.append(
+            f"or reject with reason: agentbus reject --project {project_id} --run {run_id} --reason \"<why>\""
         )
         actions.append(f"or resume this run: agentbus claim --project {project_id} --run {run_id} --agent <worker>")
         actions.append(f"or abandon: agentbus cancel --project {project_id} --run {run_id}")
@@ -131,6 +137,11 @@ def _build_why_diagnosis(
     if run.get("last_wake_warning"):
         reasons.append(
             f"last wake was accepted by codex but resume warned: {str(run['last_wake_warning'])[:180]}"
+        )
+    elif run.get("last_wake_info"):
+        reasons.append(
+            "last wake was accepted by codex; resume warning is informational only (a Codex Desktop "
+            f"app-server/daemon is running and drains the queue): {str(run['last_wake_info'])[:180]}"
         )
 
     if active_attempt is not None:
@@ -181,8 +192,23 @@ def _build_why_diagnosis(
             f"reopen manually if needed: agentbus claim --project {project_id} --run {run_id} --agent <worker> --force"
         )
     elif state in TERMINAL_RUN_STATES and not derived["waiting_planner"]:
-        if state == "succeeded":
+        if acceptance == "accepted":
+            reasons.append("result was accepted by the planner (acknowledged; no longer waiting)")
+            actions.append("accepted; no action is pending")
+        elif acceptance == "rejected":
+            reasons.append(
+                f"result was rejected by the planner: {acceptance_reason or '(no reason recorded)'}"
+            )
+            actions.append(
+                f"retry with a fix: agentbus dispatch --project {project_id} --retry-of {run_id} --prompt-file <fix.md>"
+            )
+            actions.append(f"or resume this run manually: agentbus claim --project {project_id} --run {run_id} --agent <worker>")
+        elif state == "succeeded":
             actions.append("review commit/evidence and close out; no action is pending")
+            actions.append(f"accept: agentbus accept --project {project_id} --run {run_id}")
+            actions.append(
+                f"or reject: agentbus reject --project {project_id} --run {run_id} --reason \"<why>\""
+            )
         else:
             actions.append(
                 f"retry with a fix: agentbus dispatch --project {project_id} --retry-of {run_id} --prompt-file <fix.md>"
@@ -308,6 +334,11 @@ def _cmd_why(args: argparse.Namespace) -> int:
         else:
             print(f"attempt: none  mode=-  worker=-")
         print(f"flags: {', '.join(derived['flags']) if derived['flags'] else '-'}")
+        if derived.get("acceptance"):
+            acc_line = f"acceptance: {derived['acceptance']}"
+            if derived.get("acceptance_reason"):
+                acc_line += f" (reason: {derived['acceptance_reason']})"
+            print(acc_line)
         if derived["waiting_planner"]:
             print(
                 f"planner_wait: wake={derived['wake_id']} delivered={_fmt_ts(derived['wake_delivered_at'])} "

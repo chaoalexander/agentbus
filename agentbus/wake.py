@@ -5,7 +5,8 @@ import sys
 import time
 from typing import Any
 
-from .adapters.codex import resolve_codex_bin, send_with_adapter
+from .adapters import dsh_host
+from .adapters.codex import SendResult, codex_wake_consumer, resolve_codex_bin, send_with_adapter
 from .agents import AgentsConfigError, load_agents_config
 from .events import log_event
 from .notify import notify
@@ -102,7 +103,7 @@ def drain_outbox_for_project(
     Delivery semantics are explicitly at-least-once; wake messages carry wake_id + run/attempt dedupe keys.
     """
     ts = int(time.time()) if now is None else now
-    stats = {"sent": 0, "retried": 0, "dead": 0, "warned": 0, "manual": 0}
+    stats = {"sent": 0, "retried": 0, "dead": 0, "warned": 0, "info": 0, "manual": 0}
 
     conn = connect_bus(project_id)
     try:
@@ -143,7 +144,15 @@ def drain_outbox_for_project(
                 if adapter is None:
                     # Degrade: no send adapter declared for this agent. Never sit
                     # pending/dead silently; mark manual, notify, print pasteable text.
-                    _mark_manual(conn, item, agents_cfg.source, ts, project_id, stats)
+                    _mark_manual(
+                        conn,
+                        item,
+                        f"no send adapter for agent '{item['target_agent']}' in {agents_cfg.source}; "
+                        "paste the wake message manually into that session",
+                        ts,
+                        project_id,
+                        stats,
+                    )
                     continue
 
             conn.execute("BEGIN IMMEDIATE")
@@ -200,6 +209,22 @@ def drain_outbox_for_project(
                     cwd=item["target_cwd"],
                     context=payload,
                 )
+            elif adapter.kind == "dsh-host":
+                host_res = dsh_host.send_prompt(item["target_session_id"], msg)
+                if not host_res.ok:
+                    # Host delivery is best-effort: downgrade to manual paste text.
+                    _mark_manual(
+                        conn,
+                        item,
+                        f"dsh-host delivery failed for agent '{item['target_agent']}' "
+                        f"({host_res.kind}: {host_res.detail[:160]}); paste the wake message manually",
+                        ts,
+                        project_id,
+                        stats,
+                        fallback_text=host_res.fallback_text or None,
+                    )
+                    continue
+                result = SendResult(ok=True, exit_code=0, stdout="", stderr="")
             else:
                 _mark_failure(
                     conn,
@@ -211,6 +236,14 @@ def drain_outbox_for_project(
                 )
                 continue
             if result.ok:
+                resume_warning = result.resume_warning
+                resume_level: str | None = None
+                wake_consumer: str | None = None
+                if resume_warning:
+                    wake_consumer = codex_wake_consumer()
+                    resume_level = "info" if wake_consumer else "warn"
+                warn_text = resume_warning if resume_level == "warn" else None
+                info_text = resume_warning if resume_level == "info" else None
                 conn.execute("BEGIN IMMEDIATE")
                 try:
                     cur = conn.execute(
@@ -219,16 +252,16 @@ def drain_outbox_for_project(
                         SET status = 'sent', sent_at = ?, sending_started_at = NULL, last_error = ?
                         WHERE id = ? AND status = 'sending'
                         """,
-                        (ts, result.resume_warning, oid),
+                        (ts, resume_warning, oid),
                     )
                     if cur.rowcount == 1:
                         conn.execute(
                             """
                             UPDATE runs
-                            SET last_wake_warning = ?, updated_at = ?
+                            SET last_wake_warning = ?, last_wake_info = ?, updated_at = ?
                             WHERE run_id = ?
                             """,
-                            (result.resume_warning, ts, item["run_id"]),
+                            (warn_text, info_text, ts, item["run_id"]),
                         )
                         log_event(
                             conn,
@@ -240,7 +273,9 @@ def drain_outbox_for_project(
                                 "wake_id": item["wake_id"],
                                 "event_type": item["event_type"],
                                 "attempts": int(item["attempts"]),
-                                "resume_warning": result.resume_warning,
+                                "resume_warning": resume_warning,
+                                "resume_level": resume_level,
+                                "wake_consumer": wake_consumer,
                                 "target_agent": item["target_agent"],
                                 "target_session_id": item["target_session_id"],
                             },
@@ -253,12 +288,14 @@ def drain_outbox_for_project(
                     raise
                 if cur.rowcount == 1:
                     stats["sent"] += 1
-                    if result.resume_warning:
+                    if resume_level == "warn":
                         stats["warned"] += 1
                         notify(
                             f"agentbus [{project_id}] wake warning",
-                            f"{item['run_id']}: queued to codex but resume warned ({result.resume_warning[:120]})",
+                            f"{item['run_id']}: queued to codex but resume warned ({str(resume_warning)[:120]})",
                         )
+                    elif resume_level == "info":
+                        stats["info"] += 1
             else:
                 _mark_failure(conn, item, result.error or "codex queue failed", ts, project_id, stats)
         return stats
@@ -266,12 +303,17 @@ def drain_outbox_for_project(
         conn.close()
 
 
-def _mark_manual(conn, item, source: str, ts: int, project_id: str, stats: dict[str, int]) -> None:
-    """Degrade a wake whose target agent has no declared send adapter."""
-    reason = (
-        f"no send adapter for agent '{item['target_agent']}' in {source}; "
-        "paste the wake message manually into that session"
-    )
+def _mark_manual(
+    conn,
+    item,
+    reason: str,
+    ts: int,
+    project_id: str,
+    stats: dict[str, int],
+    *,
+    fallback_text: str | None = None,
+) -> None:
+    """Degrade a wake that cannot be delivered automatically (no adapter or host failure)."""
     manual_text = ""
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -282,7 +324,7 @@ def _mark_manual(conn, item, source: str, ts: int, project_id: str, stats: dict[
         )
         if cur.rowcount == 1:
             payload = json.loads(item["payload_json"])
-            manual_text = format_wake_message(payload)
+            manual_text = fallback_text or format_wake_message(payload)
             log_event(
                 conn,
                 kind="outbox_manual",
@@ -310,11 +352,10 @@ def _mark_manual(conn, item, source: str, ts: int, project_id: str, stats: dict[
     stats["manual"] += 1
     notify(
         f"agentbus [{project_id}] MANUAL WAKE",
-        f"{item['run_id']}/{item['attempt_id']}: no send adapter for '{item['target_agent']}'; paste wake text into the planner session",
+        f"{item['run_id']}/{item['attempt_id']}: {reason[:140]}; paste wake text into the planner session",
     )
     print(
-        f"\n[agentbus] manual wake required for {item['run_id']} "
-        f"(no send adapter for agent '{item['target_agent']}')\n{manual_text}\n",
+        f"\n[agentbus] manual wake required for {item['run_id']} ({reason})\n{manual_text}\n",
         file=sys.stderr,
     )
 

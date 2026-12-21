@@ -17,6 +17,7 @@ class GitSnapshot:
     head_sha: str | None
     dirty_count: int
     status_short: str
+    porcelain: str = ""
 
 
 def _run_git(cwd: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -55,15 +56,20 @@ def resolve_git_location(cwd: Path) -> GitLocation | None:
 
 
 def snapshot_git(cwd: Path) -> GitSnapshot:
-    """Capture HEAD SHA and dirty file count for diagnostic evidence and retry safety."""
+    """Capture HEAD SHA + full `status --porcelain` snapshot for evidence and retry safety."""
     head = _run_git(cwd, ["rev-parse", "--short=12", "HEAD"])
     head_sha = head.stdout.strip() if head.returncode == 0 and head.stdout.strip() else None
 
     st = _run_git(cwd, ["status", "--porcelain"])
     if st.returncode != 0:
-        return GitSnapshot(head_sha=head_sha, dirty_count=0, status_short="")
+        return GitSnapshot(head_sha=head_sha, dirty_count=0, status_short="", porcelain="")
     lines = [ln for ln in st.stdout.splitlines() if ln.strip()]
     short = "\n".join(lines[:20])
     if len(lines) > 20:
         short += f"\n... (+{len(lines) - 20} more)"
-    return GitSnapshot(head_sha=head_sha, dirty_count=len(lines), status_short=short)
+    return GitSnapshot(
+        head_sha=head_sha,
+        dirty_count=len(lines),
+        status_short=short,
+        porcelain=st.stdout,
+    )

@@ -143,6 +143,8 @@ class AgentBusTests(unittest.TestCase):
         self.codex_mode_file.write_text("ok", encoding="utf-8")
         self.dsh_mode_file = self.root / "dsh_mode.txt"
         self.dsh_mode_file.write_text("missing_cred", encoding="utf-8")
+        self.dsh_home = self.root / "dsh_home"
+        self.dsh_home.mkdir()
 
         self.agentbus_bin = _make_exec(
             self.bin_dir / "agentbus",
@@ -256,8 +258,11 @@ raise SystemExit(1)
         os.environ["AGENTBUS_HOME"] = str(self.home)
         os.environ["AGENTBUS_NO_NOTIFY"] = "1"
         os.environ["AGENTBUS_DISABLE_KICKSTART"] = "1"
+        os.environ["AGENTBUS_CODEX_WAKE_CONSUMER"] = "none"
         os.environ["AGENTBUS_CODEX_BIN"] = str(self.fake_codex)
         os.environ["AGENTBUS_DSH_BIN"] = str(self.fake_dsh)
+        os.environ["DSH_HOME"] = str(self.dsh_home)
+        os.environ["AGENTBUS_STATE"] = str(self.home)
         os.environ["PATH"] = f"{self.bin_dir}:{os.environ.get('PATH', '')}"
         os.environ["PYTHONPATH"] = str(REPO_ROOT)
         self.env = os.environ.copy()
@@ -302,6 +307,40 @@ raise SystemExit(1)
             stderr=subprocess.PIPE,
             text=True,
         )
+
+    def invoke_main(
+        self,
+        *args: str,
+        cwd: Path | None = None,
+        env_extra: dict[str, str | None] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run the CLI in-process (for tests that patch host adapters)."""
+        import contextlib
+        import io
+        from agentbus.cli import main as cli_main
+
+        old_cwd = os.getcwd()
+        saved: dict[str, str | None] = {}
+        try:
+            if env_extra:
+                for k, v in env_extra.items():
+                    saved[k] = os.environ.get(k)
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            os.chdir(cwd or self.root)
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cli_main(list(args))
+            return subprocess.CompletedProcess(list(args), rc, out.getvalue(), err.getvalue())
+        finally:
+            os.chdir(old_cwd)
+            for k, old in saved.items():
+                if old is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old
 
     def read_wakes(self) -> list[dict]:
         if not self.wake_log.exists():
@@ -666,7 +705,8 @@ raise SystemExit(1)
         cols_runs = {r[1] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
         cols_att = {r[1] for r in conn.execute("PRAGMA table_info(attempts)").fetchall()}
         self.assertIn("queue_timeout_s", cols_runs)
-        self.assertTrue({"queued_until", "claimed_at_ns"} <= cols_att)
+        self.assertIn("last_wake_info", cols_runs)
+        self.assertTrue({"queued_until", "claimed_at_ns", "start_porcelain"} <= cols_att)
         self.assertTrue(
             conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_attempts_status_queue'"
@@ -858,8 +898,9 @@ raise SystemExit(1)
         # Deterministic concurrent --force: both commands begin before the winner writes claimed_at_ns.
         import threading
         import agentbus.cli as cli_mod
+        import agentbus.commands.claim as claim_cmd
 
-        orig_print = cli_mod._print_json
+        orig_print = claim_cmd._print_json
         orig_time_ns = time.time_ns
         barrier = threading.Barrier(2)
         lock = threading.Lock()
@@ -887,7 +928,7 @@ raise SystemExit(1)
 
         try:
             time.time_ns = fake_time_ns
-            cli_mod._print_json = fake_print
+            claim_cmd._print_json = fake_print
             threads = [threading.Thread(target=worker, args=(f"fw{i}",)) for i in range(2)]
             for th in threads:
                 th.start()
@@ -896,7 +937,7 @@ raise SystemExit(1)
                 self.assertFalse(th.is_alive())
         finally:
             time.time_ns = orig_time_ns
-            cli_mod._print_json = orig_print
+            claim_cmd._print_json = orig_print
 
         self.assertEqual(sorted(rcs), [0, 1])
         ok_payload = next(p for p, err in printed if p.get("ok") is True and not err)
@@ -920,6 +961,220 @@ raise SystemExit(1)
         f3 = self.run_cli("claim", "--run", f["run_id"], "--agent", "w9", "--force", "--json", cwd=repo)
         self.assertEqual(f3.returncode, 0, f3.stderr)
         self.assertEqual(json.loads(f3.stdout)["attempt_no"], 3)
+
+    def test_accept_reject_clears_waiting_and_ls_shows_verdict(self) -> None:
+        repo = _init_git_repo(self.root / "ack")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        proj = get_project("ack")
+        assert proj is not None
+        prompt = self.root / "ack.md"
+        prompt.write_text("Ack test\n", encoding="utf-8")
+
+        # run1: completed wake shifted past planner grace -> STALLED; accept clears it.
+        r1 = json.loads(
+            self.run_cli("dispatch", "--to", "pull", "--from", "codex:tack1", "--prompt-file", str(prompt), cwd=repo).stdout
+        )
+        c1 = json.loads(self.run_cli("claim", "--run", r1["run_id"], "--agent", "w1", "--json", cwd=repo).stdout)
+        self.assertEqual(
+            self.run_cli(
+                "done", "--token", c1["attempt_token"], "--status", "succeeded", "--summary", "r1 ok", cwd=repo
+            ).returncode,
+            0,
+        )
+        self.wait_for(lambda: len(self.read_wakes()) == 1)
+        why_wait = self._why(r1["run_id"], repo)
+        self.assertEqual(why_wait["derived"]["flags"], ["WAITING_PLANNER"])
+        self.assertEqual(why_wait["derived"]["acceptance"], "unaccepted")
+        self.assertIsNone(why_wait["derived"]["acceptance_reason"])
+        self.assertIsNone(why_wait["derived"]["acceptance_at"])
+
+        conn = connect_bus("ack")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("UPDATE outbox SET sent_at = sent_at - 700 WHERE run_id = ?", (r1["run_id"],))
+        conn.execute("UPDATE events SET ts = ts - 700 WHERE run_id = ? AND kind = 'outbox_sent'", (r1["run_id"],))
+        conn.execute("COMMIT")
+        conn.close()
+        self.assertEqual(self._why(r1["run_id"], repo)["derived"]["flags"], ["STALLED"])
+
+        acc = self.run_cli("accept", "--run", r1["run_id"], cwd=repo)
+        self.assertEqual(acc.returncode, 0, acc.stderr)
+        ao = json.loads(acc.stdout)
+        self.assertTrue(ao["ok"])
+        self.assertTrue(ao["accepted"])
+        self.assertEqual(ao["acceptance"], "accepted")
+        self.assertEqual(ao["previous_acceptance"], "unaccepted")
+        why_acc = self._why(r1["run_id"], repo)
+        self.assertEqual(why_acc["derived"]["flags"], [])
+        self.assertFalse(why_acc["derived"]["waiting_planner"])
+        self.assertFalse(why_acc["derived"]["stalled"])
+        self.assertEqual(why_acc["derived"]["acceptance"], "accepted")
+        self.assertIsNotNone(why_acc["derived"]["acceptance_at"])
+        self.assertEqual(why_acc["timeline"][-1]["kind"], "run_accepted")
+        self.assertEqual(why_acc["timeline"][-1]["data"]["reason"], None)
+        # Accepted run never triggers a stalled alert, even far in the future.
+        self.assertEqual(reap_project(proj, now=int(time.time()) + 100000)["stalled_alerts"], 0)
+
+        ls_acc = json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)
+        row1 = [r for r in ls_acc["runs"] if r["run_id"] == r1["run_id"]][0]
+        self.assertEqual(row1["acceptance"], "accepted")
+        self.assertEqual(row1["flags"], [])
+        ls_text = self.run_cli("ls", cwd=repo)
+        self.assertIn("ACCEPT", ls_text.stdout)
+        self.assertRegex(ls_text.stdout, r"ack\s+ack-0001\s+\S+\s+pull\s+succeeded\s+-\s+accepted")
+        why_text = self.run_cli("why", r1["run_id"], cwd=repo)
+        self.assertIn("acceptance: accepted", why_text.stdout)
+
+        # run2: reject requires a non-empty reason, writes an event, clears waiting, shows in ls/why.
+        r2 = json.loads(
+            self.run_cli("dispatch", "--to", "pull", "--from", "codex:tack2", "--prompt-file", str(prompt), cwd=repo).stdout
+        )
+        c2 = json.loads(self.run_cli("claim", "--run", r2["run_id"], "--agent", "w2", "--json", cwd=repo).stdout)
+        self.assertEqual(
+            self.run_cli(
+                "done", "--token", c2["attempt_token"], "--status", "succeeded", "--summary", "r2 maybe", cwd=repo
+            ).returncode,
+            0,
+        )
+        self.wait_for(lambda: len(self.read_wakes()) == 2)
+        self.assertEqual(self._why(r2["run_id"], repo)["derived"]["flags"], ["WAITING_PLANNER"])
+        no_reason = self.run_cli("reject", "--run", r2["run_id"], cwd=repo)
+        self.assertNotEqual(no_reason.returncode, 0)
+        empty_reason = self.run_cli("reject", "--run", r2["run_id"], "--reason", "   ", cwd=repo)
+        self.assertEqual(empty_reason.returncode, 1)
+        self.assertEqual(json.loads(empty_reason.stderr)["error_code"], "reason_required")
+        rej = self.run_cli("reject", "--run", r2["run_id"], "--reason", "tests missing", cwd=repo)
+        self.assertEqual(rej.returncode, 0, rej.stderr)
+        ro = json.loads(rej.stdout)
+        self.assertTrue(ro["rejected"])
+        self.assertEqual(ro["acceptance"], "rejected")
+        self.assertEqual(ro["reason"], "tests missing")
+        self.assertEqual(ro["previous_acceptance"], "unaccepted")
+        why_rej = self._why(r2["run_id"], repo)
+        self.assertEqual(why_rej["derived"]["flags"], [])
+        self.assertEqual(why_rej["derived"]["acceptance"], "rejected")
+        self.assertEqual(why_rej["derived"]["acceptance_reason"], "tests missing")
+        ev = why_rej["timeline"][-1]
+        self.assertEqual(ev["kind"], "run_rejected")
+        self.assertEqual(ev["data"]["reason"], "tests missing")
+        self.assertTrue(any("rejected by the planner: tests missing" in x for x in why_rej["diagnosis"]["reasons"]))
+        self.assertTrue(any("--retry-of ack-0002" in x for x in why_rej["diagnosis"]["next_actions"]))
+        ls_rej = json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)
+        row2 = [r for r in ls_rej["runs"] if r["run_id"] == r2["run_id"]][0]
+        self.assertEqual(row2["acceptance"], "rejected")
+        self.assertEqual(row2["acceptance_reason"], "tests missing")
+        self.assertRegex(self.run_cli("ls", cwd=repo).stdout, r"ack\s+ack-0002\s+\S+\s+pull\s+succeeded\s+-\s+rejected")
+        why_rej_text = self.run_cli("why", r2["run_id"], cwd=repo)
+        self.assertIn("acceptance: rejected (reason: tests missing)", why_rej_text.stdout)
+
+        # run3: non-terminal shows no acceptance and cannot be reviewed; cancelled cannot be reviewed.
+        r3 = json.loads(
+            self.run_cli("dispatch", "--to", "pull", "--from", "codex:tack3", "--prompt-file", str(prompt), cwd=repo).stdout
+        )
+        queued_accept = self.run_cli("accept", "--run", r3["run_id"], cwd=repo)
+        self.assertEqual(queued_accept.returncode, 1)
+        self.assertEqual(json.loads(queued_accept.stderr)["error_code"], "run_not_terminal")
+        ls_pre = json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)
+        row3 = [r for r in ls_pre["runs"] if r["run_id"] == r3["run_id"]][0]
+        self.assertIsNone(row3["acceptance"])
+        self.assertEqual(self.run_cli("cancel", "--run", r3["run_id"], cwd=repo).returncode, 0)
+        cancelled_accept = self.run_cli("accept", "--run", r3["run_id"], cwd=repo)
+        self.assertEqual(cancelled_accept.returncode, 1)
+        self.assertEqual(json.loads(cancelled_accept.stderr)["error_code"], "run_cancelled")
+        missing = self.run_cli("reject", "--run", "ack-9999", "--reason", "x", cwd=repo)
+        self.assertEqual(missing.returncode, 1)
+        self.assertEqual(json.loads(missing.stderr)["error_code"], "run_not_found")
+
+    def test_resume_warning_graded_info_when_codex_consumer_running(self) -> None:
+        repo = _init_git_repo(self.root / "resume")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        prompt = self.root / "r.md"
+        prompt.write_text("Resume grading\n", encoding="utf-8")
+        self.codex_mode_file.write_text("resume_warn", encoding="utf-8")
+
+        def run_flow(caller: str, consumer: str) -> tuple[dict, dict, dict]:
+            d = json.loads(
+                self.run_cli("dispatch", "--to", "pull", "--from", caller, "--prompt-file", str(prompt), cwd=repo).stdout
+            )
+            c = json.loads(self.run_cli("claim", "--run", d["run_id"], "--agent", "w", "--json", cwd=repo).stdout)
+            done = self.run_cli(
+                "done", "--token", c["attempt_token"], "--status", "succeeded", "--summary", "resume case", cwd=repo,
+                env_extra={"AGENTBUS_CODEX_WAKE_CONSUMER": consumer},
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return d, json.loads(done.stdout), self._why(d["run_id"], repo)
+
+        # Desktop app-server running -> RESUME_INFO, no warning counter.
+        d1, done1, why1 = run_flow("codex:ti1", "desktop")
+        flushed1 = done1["outbox_flushed"]
+        self.assertEqual((flushed1["sent"], flushed1["warned"], flushed1["info"]), (1, 0, 1))
+        self.assertIn("RESUME_INFO", why1["derived"]["flags"])
+        self.assertNotIn("RESUME_WARN", why1["derived"]["flags"])
+        self.assertIsNone(why1["run"]["last_wake_warning"])
+        self.assertIn("could not resume thread", why1["run"]["last_wake_info"] or "")
+        sent_ev1 = [e for e in why1["timeline"] if e["kind"] == "outbox_sent"][-1]
+        self.assertEqual(sent_ev1["data"]["resume_level"], "info")
+        self.assertEqual(sent_ev1["data"]["wake_consumer"], "desktop")
+        self.assertTrue(any("informational only" in x for x in why1["diagnosis"]["reasons"]))
+        ls_rows = {r["run_id"]: r for r in json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)["runs"]}
+        self.assertIn("RESUME_INFO", ls_rows[d1["run_id"]]["flags"])
+        self.assertNotIn("RESUME_WARN", ls_rows[d1["run_id"]]["flags"])
+
+        # Daemon consumer also counts as informational.
+        d2, done2, why2 = run_flow("codex:ti2", "daemon")
+        self.assertEqual((done2["outbox_flushed"]["warned"], done2["outbox_flushed"]["info"]), (0, 1))
+        self.assertIn("RESUME_INFO", why2["derived"]["flags"])
+        sent_ev2 = [e for e in why2["timeline"] if e["kind"] == "outbox_sent"][-1]
+        self.assertEqual(sent_ev2["data"]["wake_consumer"], "daemon")
+
+        # No consumer running -> real RESUME_WARN.
+        d3, done3, why3 = run_flow("codex:ti3", "none")
+        flushed3 = done3["outbox_flushed"]
+        self.assertEqual((flushed3["sent"], flushed3["warned"], flushed3["info"]), (1, 1, 0))
+        self.assertIn("RESUME_WARN", why3["derived"]["flags"])
+        self.assertNotIn("RESUME_INFO", why3["derived"]["flags"])
+        self.assertIn("could not resume thread", why3["run"]["last_wake_warning"] or "")
+        self.assertIsNone(why3["run"]["last_wake_info"])
+        sent_ev3 = [e for e in why3["timeline"] if e["kind"] == "outbox_sent"][-1]
+        self.assertEqual(sent_ev3["data"]["resume_level"], "warn")
+        self.assertIsNone(sent_ev3["data"]["wake_consumer"])
+        self.assertTrue(any("resume warned" in x for x in why3["diagnosis"]["reasons"]))
+
+    def test_spawn_timeout_auto_retries_on_dirty_repo_when_snapshot_unchanged(self) -> None:
+        repo = _init_git_repo(self.root / "dirtyretry")
+        (repo / "pre_existing_dirty.txt").write_text("user work in progress\n", encoding="utf-8")
+        self.assertEqual(self.run_cli("init", "--max-retries", "1", cwd=repo).returncode, 0)
+        proj = get_project("dirtyretry")
+        assert proj is not None
+        prompt = self.root / "dr.md"
+        prompt.write_text("Dirty retry\n", encoding="utf-8")
+        self.dsh_mode_file.write_text("sleep_clean", encoding="utf-8")
+        d = json.loads(
+            self.run_cli(
+                "dispatch", "--to", "dsh", "--mode", "spawn", "--from", "codex:tdirty",
+                "--lease", "1s", "--prompt-file", str(prompt), cwd=repo,
+            ).stdout
+        )
+        conn = connect_bus("dirtyretry")
+        self.wait_for(
+            lambda: (conn.execute("SELECT status FROM attempts WHERE attempt_id=?", (d["attempt_id"],)).fetchone() or {})["status"]
+            == "running"
+        )
+        row = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (d["attempt_id"],)).fetchone()
+        self.assertGreaterEqual(row["start_dirty_count"], 1)
+        self.assertIn("pre_existing_dirty.txt", row["start_porcelain"] or "")
+        conn.close()
+        rs = reap_project(proj, now=int(time.time()) + 10)
+        self.assertEqual(rs["auto_retries"], 1)
+        self.assertEqual(rs["timeouts"], 1)
+        why = self._why(d["run_id"], repo)
+        self.assertEqual(why["attempts"][0]["status"], "timeout")
+        self.assertEqual(why["attempts"][0]["failure_class"], "spawn_timeout")
+        self.assertTrue(why["attempts"][0]["retryable"])
+        self.assertIn("unchanged workspace snapshot", why["attempts"][0]["summary"] or "")
+        self.assertEqual(why["attempts"][1]["attempt_no"], 2)
+        # Cancel retry so the test leaves no sleeping fake worker behind.
+        self.assertEqual(self.run_cli("cancel", "--run", d["run_id"], cwd=repo).returncode, 0)
+        time.sleep(0.3)
 
     def test_cancel_three_semantics_and_reopen(self) -> None:
         repo = _init_git_repo(self.root / "cancelp")
@@ -1449,6 +1704,9 @@ raise SystemExit(1)
         self.assertEqual(cmd[-1], "-")
         self.assertEqual(cmd[cmd.index("--session-id") + 1], "sid-1")
         self.assertEqual(cmd[cmd.index("--add-dir") + 1], str(repo.resolve()))
+        # State dir MUST be added so headless workers can run `agentbus done`/write logs unattended.
+        add_dirs_in_cmd = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--add-dir"]
+        self.assertIn(str((self.home / "projects" / "modes").resolve()), add_dirs_in_cmd)
         self.assertIn(str(self.fake_dsh), ds["spawn_command_shell"])
         self.assertEqual(json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)["runs"], [])
 
@@ -1596,7 +1854,7 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
 
         # Invalid / missing / unsupported agent config fails closed with agents_config_invalid.
         bad_toml = self.root / "agents-bad.toml"
-        bad_toml.write_text('[agents.dsh]\nmode = "host"\n', encoding="utf-8")
+        bad_toml.write_text('[agents.dsh]\nmode = "bogus"\n', encoding="utf-8")
         r_bad = self.run_cli(
             "dispatch", "--to", "pull", "--from", "codex:tm", "--prompt-file", str(prompt), "--dry-run",
             cwd=repo, env_extra={"AGENTBUS_AGENTS_TOML": str(bad_toml)},
@@ -1625,8 +1883,9 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
         self.assertIn("codex", checks[("agents", "config")]["data"]["agents"])
         self.assertEqual(checks[("agents", "codex.send")]["status"], "ok")
         self.assertEqual(checks[("agents", "dsh.spawn")]["status"], "ok")
-        # Built-in dsh has no send adapter declared -> explicit warn about manual degradation.
-        self.assertEqual(checks[("agents", "dsh.send")]["status"], "warn")
+        # Built-in dsh now declares the optional best-effort dsh-host send adapter.
+        self.assertEqual(checks[("agents", "dsh.send")]["status"], "ok")
+        self.assertIn("dsh-host", checks[("agents", "dsh.send")]["detail"])
         reaper_checks = [c for c in data["checks"] if c["area"] == "reaper"]
         self.assertTrue(reaper_checks)
         self.assertTrue(all(c["status"] in ("ok", "warn") for c in reaper_checks))
@@ -1654,7 +1913,7 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
 
         # Broken agents.toml -> fail check; doctor still renders the other areas.
         bad = self.root / "doc-bad.toml"
-        bad.write_text("[agents.dsh]\nmode = 'host'\n", encoding="utf-8")
+        bad.write_text("[agents.dsh]\nmode = 'bogus'\n", encoding="utf-8")
         bad_run = self.run_cli("doctor", "--json", cwd=repo, env_extra={"AGENTBUS_AGENTS_TOML": str(bad)})
         self.assertEqual(bad_run.returncode, 1)
         bc = {(c["area"], c["name"]): c for c in json.loads(bad_run.stdout)["checks"]}
@@ -1675,6 +1934,438 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
         self.assertIn("outbox_sent", res.stdout)
         self.assertNotIn("workspace kept", res.stdout)
 
+    def test_dsh_host_adapter_recipe_and_protocol(self) -> None:
+        import base64
+        import hashlib
+        import hmac
+        from unittest import mock
+        from agentbus.adapters import dsh_host
+
+        authority = "127.0.0.1:45678"
+        payloads = dsh_host.default_payloads(authority)
+        self.assertGreaterEqual(len(payloads), 5)
+        real = payloads[0]
+        self.assertEqual(real["version"], 1)
+        self.assertEqual(real["deviceKind"], "browser")
+        self.assertEqual(real["authority"], authority)
+        self.assertTrue(real["nonce"])
+        self.assertIsInstance(real["issuedAt"], int)
+        self.assertGreater(real["expiresAt"], real["issuedAt"])
+        # Original candidate payloads are preserved as fallback.
+        self.assertIn("iat", payloads[1])
+
+        secret = bytes(range(32))
+        cname = dsh_host.cookie_name(authority)
+        expected_name = "dsh-auth-" + base64.urlsafe_b64encode(
+            hashlib.sha256(authority.encode()).digest()
+        ).decode().rstrip("=")
+        self.assertEqual(cname, expected_name)
+        cval = dsh_host.cookie_value(authority, secret, real)
+        parts = cval.split(".")
+        self.assertEqual(len(parts), 3)
+        self.assertEqual(parts[0], "v1")
+        expected_sig = base64.urlsafe_b64encode(
+            hmac.new(secret, parts[1].encode(), hashlib.sha256).digest()
+        ).decode().rstrip("=")
+        self.assertEqual(parts[2], expected_sig)
+        # Cookie value is never exposed via repr.
+        self.assertNotIn(cval, repr(dsh_host.Conn(1, (cname, cval), 0, 0)))
+
+        creds = self.root / "creds.yaml"
+        browser_secret = base64.urlsafe_b64encode(bytes(range(1, 33))).decode().rstrip("=")
+        other_hex = "ab" * 32
+        creds.write_text(
+            "version: 1\nrecords:\n  client-connection/browser-session:\n    kind: secret\n    payload:\n"
+            f"      version: 1\n      secret: {browser_secret}\n  other/hex:\n    payload:\n      token: {other_hex}\n",
+            encoding="utf-8",
+        )
+        cands = dsh_host.load_secret_candidates(creds)
+        self.assertEqual(cands[0], bytes(range(1, 33)))
+        self.assertIn(bytes.fromhex(other_hex), cands)
+
+        fake_conn = dsh_host.Conn(port=12345, cookie=("dsh-auth-x", "v1.a.b"), payload_idx=0, secret_idx=0)
+        calls: list[tuple] = []
+
+        def fake_rpc(port, method, args, cookie, timeout=None):
+            calls.append((port, method, args))
+            return 200, {
+                "type": "server-response",
+                "rpcId": "r",
+                "result": {"ok": True, "value": {"items": [{"sessionId": "s1", "cwd": "/p", "updatedAt": 1}]}},
+            }
+
+        with mock.patch.object(dsh_host, "connect", return_value=fake_conn), mock.patch.object(
+            dsh_host, "rpc", side_effect=fake_rpc
+        ):
+            res = dsh_host.list_sessions()
+        self.assertTrue(res.ok)
+        self.assertEqual(res.diagnostics["items"][0]["sessionId"], "s1")
+        self.assertEqual(calls, [(12345, "session/list", {"_request": {}})])
+
+        prompts: list[tuple] = []
+
+        def prompt_rpc(port, method, args, cookie, timeout=None):
+            prompts.append((method, args))
+            return 200, {
+                "type": "server-response",
+                "rpcId": "r",
+                "result": {"ok": True, "value": {"accepted": True}},
+            }
+
+        with mock.patch.object(dsh_host, "connect", return_value=fake_conn), mock.patch.object(
+            dsh_host, "rpc", side_effect=prompt_rpc
+        ):
+            sent = dsh_host.send_prompt("s1", "hello host")
+        self.assertTrue(sent.ok)
+        self.assertEqual(prompts[0][0], "session/prompt")
+        req = prompts[0][1]["request"]
+        self.assertEqual(req["sessionId"], "s1")
+        self.assertEqual(req["mode"], "queue")
+        self.assertEqual(req["content"], [{"type": "text", "text": "hello host"}])
+
+        # Any failure returns structured fallback text and never raises.
+        with mock.patch.object(dsh_host, "connect", side_effect=dsh_host.HostError("not_running", "no app")):
+            failed = dsh_host.send_prompt("s1", "hello host")
+        self.assertFalse(failed.ok)
+        self.assertEqual(failed.kind, "not_running")
+        self.assertIn("手动粘贴", failed.fallback_text)
+        self.assertIn("hello host", failed.fallback_text)
+
+    def test_host_mode_dispatch_resolution_token_and_fallback(self) -> None:
+        from unittest import mock
+        from agentbus.adapters import dsh_host
+
+        repo = _init_git_repo(self.root / "hostp")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        prompt = self.root / "host.md"
+        prompt.write_text("Implement host delivery\n", encoding="utf-8")
+        repo_cwd = str(repo.resolve())
+
+        def item(sid: str, cwd: str, title: str | None = None, updated: int = 1) -> dict:
+            projections = {"values": {"title": title}} if title else {}
+            return {
+                "sessionId": sid,
+                "cwd": cwd,
+                "updatedAt": updated,
+                "running": False,
+                "blank": False,
+                "projections": projections,
+            }
+
+        ok_list = dsh_host.SendResult(
+            True, "ok", "ok", diagnostics={"port": 12345, "items": [item("s-one", repo_cwd, "Host target")]}
+        )
+
+        # dry-run without --session resolves uniquely by cwd and never sends or creates a run.
+        with mock.patch.object(dsh_host, "list_sessions", return_value=ok_list) as m_list, mock.patch.object(
+            dsh_host, "send_prompt", side_effect=AssertionError("dry-run must not send")
+        ):
+            dry = self.invoke_main(
+                "dispatch", "--to", "dsh", "--mode", "host", "--from", "codex:th",
+                "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+            )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        dj = json.loads(dry.stdout)
+        self.assertEqual(dj["dispatch_mode"], "host")
+        self.assertEqual(dj["host_session_id"], "s-one")
+        self.assertNotIn("spawn_command", dj)
+        self.assertTrue(m_list.called)
+        self.assertEqual(json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)["runs"], [])
+
+        # zero matches -> fail closed and list available candidates.
+        zero_list = dsh_host.SendResult(
+            True, "ok", diagnostics={"port": 1, "items": [item("s-other", "/somewhere/else", "Other", 5)]}
+        )
+        with mock.patch.object(dsh_host, "list_sessions", return_value=zero_list):
+            zero = self.invoke_main(
+                "dispatch", "--to", "dsh", "--mode", "host", "--from", "codex:th",
+                "--prompt-file", str(prompt), cwd=repo,
+            )
+        self.assertEqual(zero.returncode, 2)
+        zerr = json.loads(zero.stderr)
+        self.assertEqual(zerr["error_code"], "host_session_not_found")
+        self.assertEqual(zerr["details"]["candidates"][0]["session_id"], "s-other")
+        self.assertIn("--session", zerr["fix_command"])
+        self.assertEqual(json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)["runs"], [])
+
+        # multiple matches -> fail closed and list matching candidates.
+        amb_list = dsh_host.SendResult(
+            True, "ok", diagnostics={"port": 1, "items": [item("s-a", repo_cwd, "A", 2), item("s-b", repo_cwd, "B", 1)]}
+        )
+        with mock.patch.object(dsh_host, "list_sessions", return_value=amb_list):
+            amb = self.invoke_main(
+                "dispatch", "--to", "dsh", "--mode", "host", "--from", "codex:th",
+                "--prompt-file", str(prompt), cwd=repo,
+            )
+        self.assertEqual(amb.returncode, 2)
+        aerr = json.loads(amb.stderr)
+        self.assertEqual(aerr["error_code"], "host_session_ambiguous")
+        self.assertEqual([c["session_id"] for c in aerr["details"]["candidates"]], ["s-a", "s-b"])
+        self.assertEqual(json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)["runs"], [])
+
+        # host unreachable during lookup (no --session) -> degrade to pull (queued, manual claim).
+        down_list = dsh_host.SendResult(False, "not_running", "no process matching 'DeepSeek Harness'")
+        with mock.patch.object(dsh_host, "list_sessions", return_value=down_list):
+            deg = self.invoke_main(
+                "dispatch", "--to", "dsh", "--mode", "host", "--from", "codex:th",
+                "--prompt-file", str(prompt), cwd=repo,
+            )
+        self.assertEqual(deg.returncode, 0, deg.stderr)
+        degj = json.loads(deg.stdout)
+        self.assertEqual(degj["requested_mode"], "host")
+        self.assertEqual(degj["dispatch_mode"], "pull")
+        self.assertIn("host session lookup failed", degj["degraded"])
+        self.assertIn("claim_command", degj)
+        self.assertEqual(degj["state"], "queued")
+
+        # explicit --session injects the prompt with embedded attempt token; worker need NOT claim.
+        sent_calls: list[tuple[str, str]] = []
+
+        def fake_send(session_id, text, log=None):
+            sent_calls.append((session_id, text))
+            return dsh_host.SendResult(True, "ok", "accepted", session_id, diagnostics={"port": 12345})
+
+        with mock.patch.object(
+            dsh_host, "list_sessions", side_effect=AssertionError("explicit --session must not list")
+        ), mock.patch.object(dsh_host, "send_prompt", side_effect=fake_send):
+            disp = self.invoke_main(
+                "dispatch", "--to", "dsh", "--mode", "host", "--session", "s-explicit",
+                "--from", "codex:th", "--prompt-file", str(prompt), cwd=repo,
+            )
+        self.assertEqual(disp.returncode, 0, disp.stderr)
+        dj2 = json.loads(disp.stdout)
+        self.assertEqual(dj2["state"], "running")
+        self.assertEqual(dj2["host_delivery"], "sent")
+        self.assertEqual(dj2["host_session_id"], "s-explicit")
+        self.assertEqual(len(sent_calls), 1)
+        self.assertEqual(sent_calls[0][0], "s-explicit")
+        injected = sent_calls[0][1]
+        self.assertIn("Implement host delivery", injected)
+        self.assertIn("[agentbus receipt contract]", injected)
+        conn = connect_bus("hostp")
+        att = conn.execute("SELECT * FROM attempts WHERE run_id = ?", (dj2["run_id"],)).fetchone()
+        run = conn.execute("SELECT * FROM runs WHERE run_id = ?", (dj2["run_id"],)).fetchone()
+        conn.close()
+        self.assertEqual(
+            (att["status"], att["dispatch_mode"], att["worker_session_id"]), ("running", "host", "s-explicit")
+        )
+        self.assertEqual((run["state"], run["dsh_session_id"]), ("running", "s-explicit"))
+        self.assertIn(f"--token {att['attempt_token']}", injected)
+        self.assertIn("--project hostp", injected)
+        fb = Path(dj2["fallback_prompt_path"])
+        self.assertTrue(fb.is_file())
+        self.assertEqual(fb.stat().st_mode & 0o777, 0o600)
+        self.assertIn(att["attempt_token"], fb.read_text(encoding="utf-8"))
+        why_host = self._why(dj2["run_id"], repo)
+        kinds_host = [e["kind"] for e in why_host["timeline"]]
+        for kind in ("run_dispatched", "attempt_started", "host_prompt_sent"):
+            self.assertIn(kind, kinds_host)
+        started_ev = [e for e in why_host["timeline"] if e["kind"] == "attempt_started"][-1]
+        self.assertEqual(started_ev["data"]["via"], "host")
+        # Worker doesn't claim: done with the embedded token works immediately.
+        token = att["attempt_token"]
+        done_h = self.run_cli("done", "--token", token, "--status", "succeeded", "--summary", "host worker done", cwd=repo)
+        self.assertEqual(done_h.returncode, 0, done_h.stderr)
+        self.wait_for(lambda: len(self.read_wakes()) == 1)
+        self.assertEqual(self._why(dj2["run_id"], repo)["run"]["state"], "succeeded")
+
+        # explicit --session + host send failure -> notification + printed pasteable text; run stays usable.
+        def fake_fail(session_id, text, log=None):
+            return dsh_host.SendResult(
+                False, "not_running", "no app", session_id,
+                fallback_text=f"[agentbus] DSH fallback for {session_id}:\n{text}",
+            )
+
+        with mock.patch.object(dsh_host, "send_prompt", side_effect=fake_fail):
+            fb_disp = self.invoke_main(
+                "dispatch", "--to", "dsh", "--mode", "host", "--session", "s-offline",
+                "--from", "codex:th", "--prompt-file", str(prompt), cwd=repo,
+            )
+        self.assertEqual(fb_disp.returncode, 0, fb_disp.stderr)
+        fbj = json.loads(fb_disp.stdout)
+        self.assertEqual(fbj["state"], "running")
+        self.assertEqual(fbj["host_delivery"], "fallback")
+        self.assertEqual(fbj["host_failure_kind"], "not_running")
+        self.assertIn("DSH host delivery failed", fb_disp.stderr)
+        self.assertIn("s-offline", fb_disp.stderr)
+        self.assertIn("[agentbus receipt contract]", fb_disp.stderr)
+        fb_file = Path(fbj["fallback_prompt_path"])
+        fb_text = fb_file.read_text(encoding="utf-8")
+        self.assertIn("Implement host delivery", fb_text)
+        conn = connect_bus("hostp")
+        att2 = conn.execute("SELECT * FROM attempts WHERE run_id = ?", (fbj["run_id"],)).fetchone()
+        conn.close()
+        self.assertIn(f"--token {att2['attempt_token']}", fb_disp.stderr)
+        why_fb = self._why(fbj["run_id"], repo)
+        kinds_fb = [e["kind"] for e in why_fb["timeline"]]
+        self.assertIn("host_prompt_failed", kinds_fb)
+        self.assertNotIn("host_prompt_sent", kinds_fb)
+        done_fb = self.run_cli(
+            "done", "--token", att2["attempt_token"], "--status", "succeeded", "--summary", "fallback paste done", cwd=repo
+        )
+        self.assertEqual(done_fb.returncode, 0, done_fb.stderr)
+
+        # host mode rejects spawn-only flags.
+        bad_flag = self.invoke_main(
+            "dispatch", "--to", "dsh", "--mode", "host", "--session", "s-x", "--model", "m",
+            "--from", "codex:th", "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+        )
+        self.assertEqual(bad_flag.returncode, 2)
+        self.assertEqual(json.loads(bad_flag.stderr)["error_code"], "spawn_flag_unused")
+
+        # Declarative per-agent mode=host works; missing [agents.dsh.send] degrades host -> pull.
+        host_toml = self.root / "agents-host.toml"
+        host_toml.write_text(
+            f"""version = 1
+
+[agents.codex]
+mode = "pull"
+
+[agents.codex.send]
+kind = "codex-queue"
+bin = {json.dumps(str(self.fake_codex))}
+args = ["queue", "--thread", "{{session_id}}", "--message", "{{message}}", "--resume"]
+probe_args = ["queue", "--help"]
+probe_require = ["--thread", "--resume"]
+
+[agents.dsh]
+mode = "host"
+
+[agents.dsh.spawn]
+kind = "dsh-headless"
+bin = {json.dumps(str(self.fake_dsh))}
+args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission_mode}}", "--approval-policy", "{{approval_policy}}", "--add-dir", "{{project_root}}", "-"]
+
+[agents.dsh.send]
+kind = "dsh-host"
+""",
+            encoding="utf-8",
+        )
+        with mock.patch.object(dsh_host, "list_sessions", return_value=ok_list), mock.patch.object(
+            dsh_host, "send_prompt", side_effect=AssertionError("dry-run must not send")
+        ):
+            dry_mode = self.invoke_main(
+                "dispatch", "--to", "dsh", "--from", "codex:th", "--prompt-file", str(prompt),
+                "--dry-run", cwd=repo, env_extra={"AGENTBUS_AGENTS_TOML": str(host_toml)},
+            )
+        self.assertEqual(dry_mode.returncode, 0, dry_mode.stderr)
+        dm = json.loads(dry_mode.stdout)
+        self.assertEqual((dm["requested_mode"], dm["dispatch_mode"], dm["host_session_id"]), ("host", "host", "s-one"))
+
+        no_host_send = self.root / "agents-nohost.toml"
+        no_host_send.write_text('version = 1\n\n[agents.codex]\nmode = "pull"\n\n[agents.dsh]\nmode = "host"\n', encoding="utf-8")
+        deg2 = self.invoke_main(
+            "dispatch", "--to", "dsh", "--mode", "host", "--from", "codex:th", "--prompt-file", str(prompt),
+            "--dry-run", cwd=repo, env_extra={"AGENTBUS_AGENTS_TOML": str(no_host_send)},
+        )
+        self.assertEqual(deg2.returncode, 0, deg2.stderr)
+        dg2 = json.loads(deg2.stdout)
+        self.assertEqual((dg2["requested_mode"], dg2["dispatch_mode"]), ("host", "pull"))
+        self.assertIn("host send adapter", dg2["degraded"])
+
+    def test_spawn_preflight_agent_preset_one_way_gate(self) -> None:
+        import shutil as _shutil
+
+        repo = _init_git_repo(self.root / "preset")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        prompt = self.root / "preset.md"
+        prompt.write_text("Preset gate\n", encoding="utf-8")
+        enc = self.dsh_home / "sessions" / "--encoded--"
+
+        # Messaged from GUI/Host -> agent-preset/selected recorded -> spawn fails closed.
+        gui_sid = "session-gui-1"
+        (enc / gui_sid).mkdir(parents=True)
+        (enc / gui_sid / "session.v4.jsonl").write_text(
+            json.dumps({"type": "session/start", "seq": 1}) + "\n"
+            + json.dumps({"type": "agent-preset/selected", "seq": 20, "time": 123, "data": {"agentPreset": "standard"}})
+            + "\n",
+            encoding="utf-8",
+        )
+        r_gui = self.run_cli(
+            "dispatch", "--to", "dsh", "--mode", "spawn", "--session-id", gui_sid,
+            "--from", "codex:tp", "--prompt-file", str(prompt), cwd=repo,
+        )
+        self.assertEqual(r_gui.returncode, 2)
+        err = json.loads(r_gui.stderr)
+        self.assertEqual(err["error_code"], "session_preset_locked")
+        self.assertEqual(err["details"]["session_id"], gui_sid)
+        self.assertEqual(err["details"]["preset_event"]["agentPreset"], "standard")
+        self.assertIn("Do not retry", err["message"])
+        self.assertIn("--mode pull", err["fix_command"])
+        self.assertEqual(json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)["runs"], [])
+
+        # Opened-but-never-messaged session records nothing -> spawn preflight allows it.
+        view_sid = "session-view-1"
+        (enc / view_sid).mkdir(parents=True)
+        (enc / view_sid / "session.v4.jsonl").write_text(json.dumps({"type": "session/start", "seq": 1}) + "\n", encoding="utf-8")
+        r_view = self.run_cli(
+            "dispatch", "--to", "dsh", "--mode", "spawn", "--session-id", view_sid,
+            "--from", "codex:tp", "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+        )
+        self.assertEqual(r_view.returncode, 0, r_view.stderr)
+        dv = json.loads(r_view.stdout)
+        self.assertEqual(dv["dispatch_mode"], "spawn")
+        self.assertIn(view_sid, dv["spawn_command"])
+
+        if _shutil.which("zstd"):
+            # Compressed real session log is inspected too.
+            z_sid = "session-zstd-1"
+            (enc / z_sid).mkdir(parents=True)
+            raw = (
+                json.dumps({"type": "session/start", "seq": 1})
+                + "\n"
+                + json.dumps({"type": "agent-preset/selected", "seq": 2, "data": {"agentPreset": "standard"}})
+                + "\n"
+            ).encode()
+            subprocess.run(["zstd", "-q", "-o", str(enc / z_sid / "session.v4.jsonl.zstd")], input=raw, check=True)
+            r_z = self.run_cli(
+                "dispatch", "--to", "dsh", "--mode", "spawn", "--session-id", z_sid,
+                "--from", "codex:tp", "--prompt-file", str(prompt), cwd=repo,
+            )
+            self.assertEqual(r_z.returncode, 2)
+            self.assertEqual(json.loads(r_z.stderr)["error_code"], "session_preset_locked")
+
+            # Corrupt log -> fail closed (no silent bypass).
+            bad_sid = "session-corrupt-1"
+            (enc / bad_sid).mkdir(parents=True)
+            (enc / bad_sid / "session.v4.jsonl.zstd").write_bytes(b"not a zstd stream")
+            r_bad = self.run_cli(
+                "dispatch", "--to", "dsh", "--mode", "spawn", "--session-id", bad_sid,
+                "--from", "codex:tp", "--prompt-file", str(prompt), cwd=repo,
+            )
+            self.assertEqual(r_bad.returncode, 2)
+            self.assertEqual(json.loads(r_bad.stderr)["error_code"], "session_preset_check_failed")
+
+        # Defense-in-depth: wrapper re-checks before launch (session pinned after dispatch).
+        from agentbus.adapters.dsh import run_dsh_wrapper
+
+        conn = connect_bus("preset")
+        now = int(time.time())
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO runs(run_id, project_id, caller_agent, caller_session_id, target_agent, dsh_session_id, "
+            "prompt_path, state, active_attempt_id, created_at, updated_at) "
+            "VALUES ('preset-wrap', 'preset', 'codex', 'tp', 'dsh', ?, ?, 'queued', 'preset-wrap-a1', ?, ?)",
+            (gui_sid, str(prompt), now, now),
+        )
+        conn.execute(
+            "INSERT INTO attempts(attempt_id, attempt_token, run_id, attempt_no, dispatch_mode, worker_agent, "
+            "status, queued_until) VALUES ('preset-wrap-a1', 'preset-wrap-tok', 'preset-wrap', 1, 'spawn', 'dsh', 'queued', ?)",
+            (now + 600,),
+        )
+        conn.execute("COMMIT")
+        conn.close()
+        self.assertEqual(run_dsh_wrapper("preset", "preset-wrap-a1"), 1)
+        conn = connect_bus("preset")
+        att = conn.execute("SELECT * FROM attempts WHERE attempt_id='preset-wrap-a1'").fetchone()
+        conn.close()
+        self.assertEqual(att["status"], "failed")
+        self.assertEqual(att["failure_class"], "session_preset_locked")
+        self.assertEqual(att["retryable"], 0)
+        why_wrap = self._why("preset-wrap", repo)
+        self.assertIn("agent-preset/selected", why_wrap["active_attempt"]["summary"])
+        self.assertEqual(reap_project(get_project("preset"), now=now + 10000)["auto_retries"], 0)
+
     def test_dsh_spawn_adapter_structured_only_and_retry_safety(self) -> None:
         repo = _init_git_repo(self.root / "dshproj")
         self.assertEqual(self.run_cli("init", "--max-retries", "1", cwd=repo).returncode, 0)
@@ -1693,6 +2384,7 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
         self.assertIn("retryable=false", m1)
         cmd_log = json.loads((self.home / "projects" / "dshproj" / "logs" / f"{d1['attempt_id']}.cmd.json").read_text())
         self.assertIn("--add-dir", cmd_log["cmd"])
+        self.assertIn(str((self.home / "projects" / "dshproj").resolve()), cmd_log["add_dirs"])
         self.assertEqual(cmd_log["permission_mode"], "workspace-write")
         self.assertEqual(cmd_log["approval_policy"], "ask")
 
