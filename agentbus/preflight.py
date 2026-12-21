@@ -6,11 +6,11 @@ from pathlib import Path
 from typing import Any
 
 from .adapters.codex import resolve_codex_bin
-from .adapters.dsh import resolve_dsh_bin, verify_dsh_profile
+from .adapters.dsh import build_dsh_argv, resolve_dsh_bin, verify_dsh_profile
+from .agents import AgentsConfig, AgentsConfigError, load_agents_config
 from .config import parse_duration
 from .registry import ProjectRecord
 
-SUPPORTED_TARGETS = ("pull", "dsh")
 SUPPORTED_CALLERS = ("codex",)
 
 
@@ -35,6 +35,10 @@ class PreflightError(RuntimeError):
 @dataclass(frozen=True)
 class DispatchPlan:
     target_agent: str
+    requested_mode: str
+    dispatch_mode: str
+    degraded: str | None
+    warnings: tuple[str, ...]
     target_profile: str | None
     target_model: str | None
     caller_agent: str
@@ -50,17 +54,26 @@ class DispatchPlan:
     verify_timeout_s: int
     planner_grace_s: int
     max_auto_retries: int
-    codex_bin: str
     dsh_bin: str | None
+    spawn_command: list[str] | None = None
+    agents_source: str = "builtin"
 
 
 def parse_caller(raw_caller: str | None) -> tuple[str, str]:
     value = raw_caller or os.environ.get("AGENTBUS_CALLER")
     if not value:
+        thread_id = os.environ.get("CODEX_THREAD_ID", "").strip()
+        if thread_id:
+            value = f"codex:{thread_id}"
+    if not value:
         raise PreflightError(
             "missing_caller",
             "caller session is required so agentbus knows who to wake (fail-closed)",
-            fix_command="add --from codex:<thread-uuid> (or export AGENTBUS_CALLER=codex:<thread-uuid>)",
+            fix_command=(
+                "pass --from codex:<thread-uuid> (Codex shell tool subprocesses auto-detect CODEX_THREAD_ID; "
+                "MCP resident servers do not inherit it and must pass --from explicitly) "
+                "or export AGENTBUS_CALLER=codex:<thread-uuid>"
+            ),
         )
     if ":" not in value:
         raise PreflightError(
@@ -74,7 +87,7 @@ def parse_caller(raw_caller: str | None) -> tuple[str, str]:
     if agent not in SUPPORTED_CALLERS:
         raise PreflightError(
             "unsupported_caller",
-            f"caller agent {agent!r} is not supported in v0; supported: {', '.join(SUPPORTED_CALLERS)}",
+            f"caller agent {agent!r} is not supported; supported: {', '.join(SUPPORTED_CALLERS)}",
             fix_command="use --from codex:<thread-uuid>",
         )
     if not sid:
@@ -84,6 +97,17 @@ def parse_caller(raw_caller: str | None) -> tuple[str, str]:
             fix_command="use --from codex:<thread-uuid>",
         )
     return agent, sid
+
+
+def _load_agents_or_raise() -> AgentsConfig:
+    try:
+        return load_agents_config()
+    except AgentsConfigError as exc:
+        raise PreflightError(
+            "agents_config_invalid",
+            str(exc),
+            fix_command="fix the agents.toml file or unset AGENTBUS_AGENTS_TOML",
+        ) from exc
 
 
 def run_dispatch_preflight(
@@ -103,14 +127,24 @@ def run_dispatch_preflight(
     verify_cmd: str | None,
     verify_timeout_raw: str | None,
     max_retries_override: int | None,
+    mode: str | None = None,
     check_live_codex: bool = True,
 ) -> DispatchPlan:
+    agents_cfg = _load_agents_or_raise()
     target = target_agent.strip().lower()
-    if target not in SUPPORTED_TARGETS:
+    supported_targets = agents_cfg.supported_targets()
+    if target != "pull" and agents_cfg.get(target) is None:
         raise PreflightError(
             "unsupported_target",
-            f"target agent {target!r} is not supported in v0; supported: {', '.join(SUPPORTED_TARGETS)}",
-            fix_command=f"agentbus dispatch --to dsh --prompt-file {prompt_file}",
+            f"target agent {target!r} is not configured; supported: {', '.join(supported_targets)}",
+            fix_command=f"agentbus dispatch --to pull --prompt-file {prompt_file}",
+            details={"supported_targets": supported_targets},
+        )
+    if mode is not None and mode.strip().lower() not in ("pull", "spawn"):
+        raise PreflightError(
+            "invalid_mode",
+            f"invalid --mode {mode!r}; supported: pull, spawn",
+            fix_command=f"agentbus dispatch --to {target} --mode pull --prompt-file {prompt_file}",
         )
 
     caller_agent, caller_session_id = parse_caller(caller_raw)
@@ -151,32 +185,73 @@ def run_dispatch_preflight(
     if max_auto_retries < 0:
         raise PreflightError("invalid_retries", "--max-retries must be >= 0")
 
-    codex_bin = ""
-    if check_live_codex:
-        resolved_codex, codex_notes = resolve_codex_bin(project.config.get("codex_bin"))
+    warnings: list[str] = []
+
+    # Resolve how the target agent is driven. pull is the default for every agent;
+    # spawn is opt-in via agents.toml or --mode spawn, and degrades to pull when
+    # the spawn adapter is not configured.
+    degraded: str | None = None
+    if target == "pull":
+        if mode is not None and mode.strip().lower() != "pull":
+            raise PreflightError(
+                "mode_conflict",
+                "--to pull only supports pull mode",
+                fix_command=f"use --to dsh --mode {mode.strip().lower()} or pick a configured agent",
+            )
+        requested_mode = "pull"
+        dispatch_mode = "pull"
+    else:
+        spec = agents_cfg.get(target)
+        assert spec is not None
+        requested_mode = (mode or spec.mode).strip().lower()
+        if requested_mode == "spawn" and spec.spawn is None:
+            dispatch_mode = "pull"
+            degraded = (
+                f"spawn adapter for '{target}' is not configured in {agents_cfg.source}; "
+                "degraded to pull mode (manual claim)"
+            )
+            warnings.append(degraded)
+        else:
+            dispatch_mode = requested_mode
+
+    # Caller wake capability: missing send adapter degrades to manual paste text
+    # at completion time instead of failing dispatch.
+    caller_spec = agents_cfg.get(caller_agent)
+    send_adapter = caller_spec.send if caller_spec is not None else None
+    if send_adapter is None:
+        warnings.append(
+            f"send adapter for caller agent '{caller_agent}' is not configured in {agents_cfg.source}; "
+            "terminal wakes will degrade to notification + pasteable text (MANUAL_WAKE)"
+        )
+    elif check_live_codex and send_adapter.kind == "codex-queue":
+        resolved_codex, codex_notes = resolve_codex_bin(
+            project.config.get("codex_bin"), send_adapter, base_dir=agents_cfg.base_dir
+        )
         if resolved_codex is None:
             raise PreflightError(
                 "codex_queue_unavailable",
-                "no codex binary supporting `queue --thread ... --resume` was found",
-                fix_command="set AGENTBUS_CODEX_BIN=/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+                "no codex binary implementing the declared send adapter was found",
+                fix_command="set AGENTBUS_CODEX_BIN=/path/to/codex or declare [agents.codex.send] in agents.toml",
                 details={"checked": codex_notes},
             )
-        codex_bin = resolved_codex
 
     target_profile: str | None = None
     target_model: str | None = model
     resolved_dsh: str | None = None
     eff_perm: str | None = None
     eff_approval: str | None = None
+    spawn_command: list[str] | None = None
 
-    if target == "dsh":
+    if dispatch_mode == "spawn":
+        spec = agents_cfg.get(target)
+        assert spec is not None and spec.spawn is not None
         if model is not None:
             pinned = project.config.get("dsh_profile", "headless")
             raise PreflightError(
                 "model_flag_unsupported",
                 "DSH headless CLI has no --model flag; model selection is pinned via profile, so --model is rejected",
                 fix_command=(
-                    f"agentbus dispatch --project {project.project_id} --to dsh "
+                    f"agentbus dispatch --project {project.project_id} --to {target} --mode spawn "
                     f"--profile {pinned} --from {caller_agent}:{caller_session_id} "
                     f"--prompt-file {prompt_file}"
                 ),
@@ -197,12 +272,14 @@ def run_dispatch_preflight(
                 fix_command=f"use --profile {pinned} (or omit --profile)",
                 details={"allowed_profiles": allowed},
             )
-        resolved_dsh, dsh_notes = resolve_dsh_bin(project.config.get("dsh_bin"))
+        resolved_dsh, dsh_notes = resolve_dsh_bin(
+            project.config.get("dsh_bin"), spec.spawn, base_dir=agents_cfg.base_dir
+        )
         if resolved_dsh is None:
             raise PreflightError(
                 "dsh_bin_missing",
                 "dsh CLI binary was not found",
-                fix_command="set AGENTBUS_DSH_BIN=/usr/local/bin/dsh",
+                fix_command="set AGENTBUS_DSH_BIN=/path/to/dsh or declare [agents.dsh.spawn] in agents.toml",
                 details={"checked": dsh_notes},
             )
         ok, detail = verify_dsh_profile(resolved_dsh, chosen_profile)
@@ -221,19 +298,53 @@ def run_dispatch_preflight(
                 "invalid_approval_policy",
                 f"invalid --approval-policy {eff_approval!r}; choices: ask, never",
             )
-    elif profile is not None:
-        raise PreflightError(
-            "profile_unused",
-            "--profile is only valid with --to dsh",
+        try:
+            spawn_command, _add_dirs = build_dsh_argv(
+                adapter=spec.spawn,
+                dsh_bin=resolved_dsh,
+                profile=chosen_profile,
+                permission_mode=eff_perm,
+                approval_policy=eff_approval,
+                project_root=project.root_path,
+                git_common_dir=project.git_common_dir,
+                dsh_session_id=dsh_session_id,
+            )
+        except (AgentsConfigError, ValueError) as exc:
+            raise PreflightError("spawn_adapter_invalid", str(exc)) from exc
+    else:
+        # Pull mode: spawn-only flags are rejected instead of silently ignored.
+        if profile is not None:
+            code = "profile_unused" if target == "pull" else "spawn_flag_unused"
+            raise PreflightError(code, "--profile is only valid in spawn mode")
+        if dsh_session_id is not None:
+            code = "session_id_unused" if target == "pull" else "spawn_flag_unused"
+            raise PreflightError(code, "--session-id is only valid in spawn mode")
+        spawn_flag = next(
+            (
+                (name, val)
+                for name, val in (
+                    ("--model", model),
+                    ("--permission-mode", permission_mode),
+                    ("--approval-policy", approval_policy),
+                )
+                if val is not None
+            ),
+            None,
         )
-    elif dsh_session_id is not None:
-        raise PreflightError(
-            "session_id_unused",
-            "--session-id is only valid with --to dsh",
-        )
+        if spawn_flag is not None:
+            extra = f"; {degraded}" if degraded else ""
+            raise PreflightError(
+                "spawn_flag_unused",
+                f"{spawn_flag[0]} is only valid when dispatch mode is spawn{extra}",
+                fix_command="use --mode spawn with a configured spawn adapter, or drop spawn-only flags for pull mode",
+            )
 
     return DispatchPlan(
         target_agent=target,
+        requested_mode=requested_mode,
+        dispatch_mode=dispatch_mode,
+        degraded=degraded,
+        warnings=tuple(warnings),
         target_profile=target_profile,
         target_model=target_model,
         caller_agent=caller_agent,
@@ -249,6 +360,7 @@ def run_dispatch_preflight(
         verify_timeout_s=verify_timeout_s,
         planner_grace_s=planner_grace_s,
         max_auto_retries=max_auto_retries,
-        codex_bin=codex_bin,
         dsh_bin=resolved_dsh,
+        spawn_command=spawn_command,
+        agents_source=agents_cfg.source,
     )

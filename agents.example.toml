@@ -1,0 +1,50 @@
+# agentbus declarative adapter configuration (copy to ~/.agentbus/agents.toml)
+#
+# Location / replacement semantics:
+#   - If neither $AGENTBUS_AGENTS_TOML nor ~/.agentbus/agents.toml exists, the built-in
+#     table (identical to this example) is used.
+#   - If a file exists, it REPLACES the built-in table completely.
+#     * An agent with no [agents.<id>.spawn] table cannot be spawned:
+#       `dispatch --mode spawn` degrades to pull mode (manual claim) and reports `degraded`.
+#     * An agent with no [agents.<id>.send] table cannot receive automatic wakes:
+#       terminal wakes degrade to a notification + pasteable text, flagged MANUAL_WAKE.
+#   - `mode` is per-agent and defaults to "pull" (manual claim inside that agent's window).
+#     "spawn" is opt-in (via `mode = "spawn"` or `dispatch --mode spawn`).
+#   - Binaries are discovered at runtime (never hardcoded to a user path):
+#       $AGENTBUS_CODEX_BIN / $AGENTBUS_DSH_BIN  >  project `init --codex-bin/--dsh-bin`
+#       > path-like `bin` here  >  PATH  >  known system app-bundle fallbacks.
+version = 1
+
+[agents.codex]
+mode = "pull"
+
+# Optional `send` adapter: deliver one message into an existing codex thread (planner wake).
+# Placeholders: {session_id} {message} {cwd} {project_id} {run_id} {attempt_id} {dedupe_key} {status}
+[agents.codex.send]
+kind = "codex-queue"
+bin = "codex"
+args = ["queue", "--thread", "{session_id}", "--message", "{message}", "--resume"]
+cwd_args = ["-C", "{cwd}"]
+probe_args = ["queue", "--help"]
+probe_require = ["--thread", "--resume"]
+
+[agents.dsh]
+mode = "pull"
+
+# Optional `spawn` adapter: launch a headless worker process (prompt arrives on stdin).
+# Placeholders: {profile} {permission_mode} {approval_policy} {project_root} {git_common_dir} {session_id}
+# kind "dsh-headless" also injects required --add-dir entries and --session-id before the
+# trailing "-" stdin sentinel when the template above does not already include them.
+# No [agents.dsh.send] is declared by default, so any wake targeting a dsh caller degrades
+# to notification + pasteable text instead of silently failing.
+[agents.dsh.spawn]
+kind = "dsh-headless"
+bin = "dsh"
+args = [
+  "--profile", "{profile}",
+  "--json",
+  "--permission-mode", "{permission_mode}",
+  "--approval-policy", "{approval_policy}",
+  "--add-dir", "{project_root}",
+  "-",
+]

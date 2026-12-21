@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import argparse
-import json
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -10,6 +10,8 @@ from typing import Any
 from . import __version__
 from .adapters.dsh import run_dsh_wrapper, spawn_dsh_wrapper_detached
 from .config import parse_duration, project_prompts_dir, write_private_file
+from .demo import run_demo
+from .doctor import format_doctor, run_doctor
 from .events import (
     ACTIVE_RUN_STATES,
     TERMINAL_ATTEMPT_STATES,
@@ -17,6 +19,7 @@ from .events import (
     derive_run_status,
     log_event,
 )
+from .explain import _cmd_why, _fmt_ts, _print_json, _worker_actor
 from .gitinfo import snapshot_git
 from .notify import notify
 from .preflight import PreflightError, run_dispatch_preflight
@@ -47,23 +50,6 @@ class _CancelExit(Exception):
         super().__init__(payload.get("message", "cancel refused"))
         self.payload = payload
         self.exit_code = exit_code
-
-
-def _print_json(data: dict[str, Any], *, err: bool = False) -> None:
-    stream = sys.stderr if err else sys.stdout
-    stream.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-
-
-def _fmt_ts(ts: int | None) -> str:
-    if not ts:
-        return "-"
-    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
-
-
-def _worker_actor(worker_agent: str | None, worker_session_id: str | None = None) -> str:
-    agent = (worker_agent or "worker").strip() or "worker"
-    session = (worker_session_id or "").strip()
-    return f"{agent}:{session}" if session else agent
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -148,11 +134,41 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         verify_cmd=args.verify,
         verify_timeout_raw=args.verify_timeout,
         max_retries_override=args.max_retries,
+        mode=args.mode,
         check_live_codex=True,
     )
 
+    if args.dry_run:
+        dry: dict[str, Any] = {
+            "ok": True,
+            "dry_run": True,
+            "project_id": proj.project_id,
+            "target_agent": plan.target_agent,
+            "requested_mode": plan.requested_mode,
+            "dispatch_mode": plan.dispatch_mode,
+            "degraded": plan.degraded,
+            "warnings": list(plan.warnings),
+            "caller": f"{plan.caller_agent}:{plan.caller_session_id}",
+            "lease_s": plan.lease_s,
+            "queue_timeout_s": plan.queue_timeout_s,
+            "verify_cmd": plan.verify_cmd,
+            "agents_source": plan.agents_source,
+        }
+        if plan.dispatch_mode == "spawn":
+            assert plan.spawn_command is not None
+            dry["spawn_command"] = plan.spawn_command
+            dry["spawn_command_shell"] = shlex.join(plan.spawn_command)
+            dry["cwd"] = str(proj.root_path)
+            dry["stdin_prompt_file"] = str(prompt_file)
+        else:
+            dry["claim_command"] = f"agentbus claim --project {proj.project_id} --agent <your-agent>"
+            dry["notify"] = f"agentbus [{proj.project_id}] new pull task"
+        _print_json(dry)
+        return 0
+
     now = int(time.time())
     caller_ident = f"{plan.caller_agent}:{plan.caller_session_id}"
+    mode = plan.dispatch_mode
     conn = connect_bus(proj.project_id)
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -186,7 +202,6 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             stored_prompt = project_prompts_dir(proj.project_id) / f"{run_id}.md"
             write_private_file(stored_prompt, plan.prompt_text)
 
-            mode = "spawn" if plan.target_agent == "dsh" else "pull"
             conn.execute(
                 """
                 INSERT INTO runs (
@@ -253,6 +268,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                     "target_profile": plan.target_profile,
                     "approval_policy": plan.approval_policy,
                     "permission_mode": plan.permission_mode,
+                    "requested_mode": plan.requested_mode,
+                    "degraded": plan.degraded,
                 },
                 ts=now,
             )
@@ -315,7 +332,9 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         "project_id": proj.project_id,
         "run_id": run_id,
         "attempt_id": attempt_id,
+        "requested_mode": plan.requested_mode,
         "dispatch_mode": mode,
+        "degraded": plan.degraded,
         "target_agent": plan.target_agent,
         "target_profile": plan.target_profile,
         "caller": f"{plan.caller_agent}:{plan.caller_session_id}",
@@ -325,6 +344,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         "verify_cmd": plan.verify_cmd,
         "state": "queued",
     }
+    if plan.warnings:
+        out["warnings"] = list(plan.warnings)
     if mode == "spawn":
         out["spawn_wrapper_pid"] = spawn_wrapper_pid
         out["permission_mode"] = plan.permission_mode
@@ -1429,323 +1450,17 @@ def _cmd_ls(args: argparse.Namespace) -> int:
     return 0
 
 
-def _json_data(raw: str | None) -> dict[str, Any]:
-    if not raw:
-        return {}
-    try:
-        obj = json.loads(raw)
-    except (TypeError, json.JSONDecodeError):
-        return {"raw": raw}
-    return obj if isinstance(obj, dict) else {"value": obj}
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    result = run_doctor(project_id=args.project)
+    if args.json:
+        _print_json(result)
+    else:
+        print(format_doctor(result))
+    return 0 if result["ok"] else 1
 
 
-def _build_why_diagnosis(
-    *,
-    project_id: str,
-    run: dict[str, Any],
-    derived: dict[str, Any],
-    active_attempt: dict[str, Any] | None,
-    outbox: list[dict[str, Any]],
-    events: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Turn durable state + events into an explicit reason and copyable next steps."""
-    reasons: list[str] = []
-    actions: list[str] = []
-    run_id = run["run_id"]
-    state = run["state"]
-    caller = f"{run['caller_agent']}:{run['caller_session_id']}"
-
-    if derived["queue_expired"] and active_attempt is not None:
-        reasons.append(
-            f"queued attempt {active_attempt['attempt_id']} passed queued_until={_fmt_ts(active_attempt['queued_until'])} "
-            f"(queue_timeout_s={run['queue_timeout_s']}); nobody claimed it, and reaper/claim will mark TIMEOUT (queue_timeout)"
-        )
-        actions.append(
-            f"claim now to record the timeout and wake {caller}: "
-            f"agentbus claim --project {project_id} --run {run_id} --agent <worker>"
-        )
-        actions.append(f"or abandon: agentbus cancel --project {project_id} --run {run_id}")
-
-    if derived["waiting_planner"] and active_attempt is not None:
-        if derived["stalled"]:
-            alerts = [
-                ev
-                for ev in events
-                if ev["kind"] == "stalled_alert" and ev["attempt_id"] == active_attempt["attempt_id"]
-            ]
-            alert_note = (
-                f"; STALLED alert recorded at {alerts[-1]['time']}"
-                if alerts
-                else "; STALLED alert not yet recorded (reaper will record it)"
-            )
-            reasons.append(
-                f"terminal wake {derived['wake_id']} for {active_attempt['attempt_id']} was delivered at "
-                f"{_fmt_ts(derived['wake_delivered_at'])} but planner {caller} has not dispatched since; "
-                f"planner_grace_s={run['planner_grace_s']} elapsed (due {_fmt_ts(derived['planner_due_at'])}){alert_note}"
-            )
-        else:
-            reasons.append(
-                f"terminal wake {derived['wake_id']} for {active_attempt['attempt_id']} was delivered at "
-                f"{_fmt_ts(derived['wake_delivered_at'])}; waiting for planner {caller} to act within "
-                f"{run['planner_grace_s']}s (due {_fmt_ts(derived['planner_due_at'])})"
-            )
-        actions.append(
-            f"act as planner {caller}: agentbus dispatch --project {project_id} --retry-of {run_id} --prompt-file <fix.md>"
-        )
-        actions.append(f"or resume this run: agentbus claim --project {project_id} --run {run_id} --agent <worker>")
-        actions.append(f"or abandon: agentbus cancel --project {project_id} --run {run_id}")
-
-    if derived["dead_outbox"] > 0:
-        dead = [ob for ob in outbox if ob["status"] == "dead"]
-        last = dead[-1] if dead else None
-        if last is not None:
-            reasons.append(
-                f"wake delivery is DEAD after {last['attempts']}/{last['max_attempts']} attempts to "
-                f"{last['target_agent']}:{last['target_session_id']}: {last['last_error'] or 'unknown error'}"
-            )
-        actions.append(
-            f"fix the wake channel (codex queue --resume), then act on {run_id} manually: "
-            f"agentbus claim --project {project_id} --run {run_id} --agent <worker>"
-        )
-    elif derived["pending_outbox"] > 0:
-        pending = [ob for ob in outbox if ob["status"] in ("pending", "sending")]
-        last = pending[-1] if pending else None
-        if last is not None:
-            reasons.append(
-                f"wake {last['wake_id']} is {last['status']} ({last['attempts']}/{last['max_attempts']} attempts, "
-                f"next_retry_at={_fmt_ts(last['next_retry_at'])}, last_error={last['last_error'] or 'none'})"
-            )
-
-    if run.get("last_wake_warning"):
-        reasons.append(
-            f"last wake was accepted by codex but resume warned: {str(run['last_wake_warning'])[:180]}"
-        )
-
-    if active_attempt is not None:
-        st = active_attempt["status"]
-        aid = active_attempt["attempt_id"]
-        worker = _worker_actor(active_attempt["worker_agent"], active_attempt["worker_session_id"])
-        if st == "running":
-            reasons.append(
-                f"attempt {aid} is running (worker={worker}, lease_until={_fmt_ts(active_attempt['lease_until'])}); "
-                "if the worker never calls done the reaper marks TIMEOUT after the lease"
-            )
-            actions.append(
-                f"wait for completion/lease expiry, or supersede: "
-                f"agentbus claim --project {project_id} --run {run_id} --agent <worker> --force"
-            )
-            actions.append(f"or cancel: agentbus cancel --project {project_id} --run {run_id}")
-        elif st == "verifying":
-            reasons.append(
-                f"attempt {aid} reported success and async verify is in progress "
-                f"(verify due {_fmt_ts(active_attempt['verify_due_at'])})"
-            )
-            actions.append("wait for verify to finish; reaper will wake the planner on pass, fail, or timeout")
-        elif st == "timing_out":
-            reasons.append(f"attempt {aid} lease expired and the reaper is finalizing it (timeout/auto-retry path)")
-            actions.append("wait for the next reaper sweep (or run `agentbus _reap`)")
-        elif st == "queued" and not derived["queue_expired"]:
-            reasons.append(
-                f"attempt {aid} is queued ({active_attempt['dispatch_mode']}) and must be claimed/started "
-                f"before {_fmt_ts(active_attempt['queued_until'])}"
-            )
-            actions.append(f"claim now: agentbus claim --project {project_id} --run {run_id} --agent <worker>")
-            actions.append(f"or cancel: agentbus cancel --project {project_id} --run {run_id}")
-        if st in TERMINAL_ATTEMPT_STATES and (active_attempt["failure_class"] or active_attempt["summary"]):
-            reasons.append(
-                f"attempt {aid} finished status={st} failure_class={active_attempt['failure_class'] or 'none'} "
-                f"retryable={str(bool(active_attempt['retryable'])).lower()}: {active_attempt['summary'] or '-'}"
-            )
-
-    if state == "cancelled":
-        cancels = [ev for ev in events if ev["kind"] == "run_cancelled"]
-        if cancels:
-            cdata = cancels[-1]["data"]
-            reasons.append(
-                f"run was cancelled (outcome={cdata.get('outcome')}, reason={cdata.get('reason') or 'none'}); "
-                "tokens are invalidated, late done is rejected, and terminal history is immutable"
-            )
-        actions.append(
-            f"reopen manually if needed: agentbus claim --project {project_id} --run {run_id} --agent <worker> --force"
-        )
-    elif state in TERMINAL_RUN_STATES and not derived["waiting_planner"]:
-        if state == "succeeded":
-            actions.append("review commit/evidence and close out; no action is pending")
-        else:
-            actions.append(
-                f"retry with a fix: agentbus dispatch --project {project_id} --retry-of {run_id} --prompt-file <fix.md>"
-            )
-            actions.append(f"or resume this run manually: agentbus claim --project {project_id} --run {run_id} --agent <worker>")
-            actions.append(f"or abandon: agentbus cancel --project {project_id} --run {run_id}")
-
-    deduped_actions: list[str] = []
-    for act in actions:
-        if act not in deduped_actions:
-            deduped_actions.append(act)
-    if not reasons:
-        reasons.append(f"no failure or stall detected (state={state}, attempt_status={active_attempt['status'] if active_attempt else 'none'})")
-    if not deduped_actions:
-        deduped_actions.append("none")
-    return {"reasons": reasons, "next_actions": deduped_actions}
-
-
-def _cmd_why(args: argparse.Namespace) -> int:
-    proj = resolve_project(Path.cwd(), args.project)
-    now = int(time.time())
-    conn = connect_bus(proj.project_id)
-    try:
-        run_row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (args.run_id,)).fetchone()
-        if run_row is None:
-            _print_json(
-                {
-                    "ok": False,
-                    "error_code": "run_not_found",
-                    "message": f"run '{args.run_id}' not found in project '{proj.project_id}' (fail-closed)",
-                },
-                err=True,
-            )
-            return 1
-        run = dict(run_row)
-        attempts = [
-            dict(a)
-            for a in conn.execute(
-                "SELECT * FROM attempts WHERE run_id = ? ORDER BY attempt_no ASC", (args.run_id,)
-            ).fetchall()
-        ]
-        active_attempt = next((a for a in attempts if a["attempt_id"] == run["active_attempt_id"]), None)
-        derived = derive_run_status(conn, run_row, now=now)
-        events = [
-            {
-                "id": ev["id"],
-                "ts": ev["ts"],
-                "time": _fmt_ts(ev["ts"]),
-                "actor": ev["actor"],
-                "kind": ev["kind"],
-                "attempt_id": ev["attempt_id"],
-                "data": _json_data(ev["data_json"]),
-            }
-            for ev in conn.execute(
-                "SELECT * FROM events WHERE run_id = ? ORDER BY id ASC", (args.run_id,)
-            ).fetchall()
-        ]
-        outbox = [
-            {
-                "wake_id": ob["wake_id"],
-                "event_type": ob["event_type"],
-                "attempt_id": ob["attempt_id"],
-                "status": ob["status"],
-                "attempts": ob["attempts"],
-                "max_attempts": ob["max_attempts"],
-                "next_retry_at": ob["next_retry_at"],
-                "sending_started_at": ob["sending_started_at"],
-                "sent_at": ob["sent_at"],
-                "last_error": ob["last_error"],
-                "target_agent": ob["target_agent"],
-                "target_session_id": ob["target_session_id"],
-                "created_at": ob["created_at"],
-            }
-            for ob in conn.execute(
-                "SELECT * FROM outbox WHERE run_id = ? ORDER BY id ASC", (args.run_id,)
-            ).fetchall()
-        ]
-        diagnosis = _build_why_diagnosis(
-            project_id=proj.project_id,
-            run=run,
-            derived=derived,
-            active_attempt=active_attempt,
-            outbox=outbox,
-            events=events,
-        )
-        if args.json:
-            _print_json(
-                {
-                    "ok": True,
-                    "project_id": proj.project_id,
-                    "generated_at": now,
-                    "run": run,
-                    "active_attempt": active_attempt,
-                    "attempts": attempts,
-                    "derived": derived,
-                    "diagnosis": diagnosis,
-                    "outbox": outbox,
-                    "timeline": events,
-                }
-            )
-            return 0
-
-        caller = f"{run['caller_agent']}:{run['caller_session_id']}"
-        print(f"RUN {run['run_id']}  state={run['state']}  target={run['target_agent']}  caller={caller}")
-        if active_attempt is not None:
-            print(
-                f"attempt {active_attempt['attempt_id']} (#{active_attempt['attempt_no']}) "
-                f"status={active_attempt['status']}  mode={active_attempt['dispatch_mode']}  "
-                f"worker={_worker_actor(active_attempt['worker_agent'], active_attempt['worker_session_id'])}"
-            )
-            print(
-                f"queued_until={_fmt_ts(active_attempt['queued_until'])}  "
-                f"lease_until={_fmt_ts(active_attempt['lease_until'])}  "
-                f"finished_at={_fmt_ts(active_attempt['finished_at'])}"
-            )
-            if active_attempt["failure_class"] or active_attempt["summary"]:
-                print(
-                    f"failure_class={active_attempt['failure_class'] or '-'}  "
-                    f"retryable={str(bool(active_attempt['retryable'])).lower()}"
-                )
-                print(f"summary: {active_attempt['summary'] or '-'}")
-        else:
-            print(f"attempt: none  mode=-  worker=-")
-        print(f"flags: {', '.join(derived['flags']) if derived['flags'] else '-'}")
-        if derived["waiting_planner"]:
-            print(
-                f"planner_wait: wake={derived['wake_id']} delivered={_fmt_ts(derived['wake_delivered_at'])} "
-                f"due={_fmt_ts(derived['planner_due_at'])} stalled={str(derived['stalled']).lower()} "
-                f"alerted={str(derived['stalled_alerted']).lower()}"
-            )
-        if derived["queue_expired"]:
-            print("queue_deadline: EXPIRED (reaper will record TIMEOUT / queue_timeout)")
-        print(
-            f"config: lease_s={run['lease_s']} queue_timeout_s={run['queue_timeout_s']} "
-            f"verify_timeout_s={run['verify_timeout_s']} planner_grace_s={run['planner_grace_s']} "
-            f"auto_retries={run['auto_retries_used']}/{run['max_auto_retries']}"
-        )
-        if run["parent_run_id"]:
-            print(f"parent_run_id: {run['parent_run_id']}")
-        print("")
-        print(f"TIMELINE ({len(events)} events)")
-        if not events:
-            print("  (no events)")
-        for ev in events:
-            data_text = json.dumps(ev["data"], ensure_ascii=False, sort_keys=True) if ev["data"] else ""
-            if len(data_text) > 220:
-                data_text = data_text[:217] + "..."
-            att_text = f" [{ev['attempt_id']}]" if ev["attempt_id"] else ""
-            line = f"  #{ev['id']:<4} {ev['time']}  {ev['actor']:<22} {ev['kind']}{att_text}"
-            if data_text and data_text != "{}":
-                line += f"  {data_text}"
-            print(line)
-        print("")
-        print("OUTBOX")
-        if not outbox:
-            print("  (no wake rows)")
-        for ob in outbox:
-            print(
-                f"  {ob['wake_id']}  {ob['event_type']}  status={ob['status']}  "
-                f"attempts={ob['attempts']}/{ob['max_attempts']}  "
-                f"sent_at={_fmt_ts(ob['sent_at'])}  next_retry_at={_fmt_ts(ob['next_retry_at'])}  "
-                f"target={ob['target_agent']}:{ob['target_session_id']}"
-            )
-            if ob["last_error"]:
-                print(f"    last_error: {ob['last_error']}")
-        print("")
-        print("DIAGNOSIS")
-        for line in diagnosis["reasons"]:
-            print(f"  - {line}")
-        print("NEXT")
-        for line in diagnosis["next_actions"]:
-            print(f"  - {line}")
-        return 0
-    finally:
-        conn.close()
+def _cmd_demo(args: argparse.Namespace) -> int:
+    return run_demo(keep=args.keep)
 
 
 def _cmd_internal_reap(args: argparse.Namespace) -> int:
@@ -1766,13 +1481,13 @@ def _cmd_internal_spawn_dsh(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agentbus",
-        description="Minimal, project-isolated, zero-polling task bus for local coding agents on macOS.",
+        description="Minimal, project-isolated, zero-polling task bus for local coding agents.",
     )
     parser.add_argument("--version", action="version", version=f"agentbus {__version__}")
     sub = parser.add_subparsers(
         dest="command",
         required=True,
-        metavar="{init,dispatch,claim,done,ls,cancel,why}",
+        metavar="{init,dispatch,claim,done,ls,cancel,why,doctor,demo}",
     )
 
     p_init = sub.add_parser("init", help="Register current git repo as an isolated project.")
@@ -1789,10 +1504,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--install-reaper", action="store_true", help="Install the single global launchd reaper plist.")
     p_init.set_defaults(func=_cmd_init)
 
-    p_disp = sub.add_parser("dispatch", help="Preflight and dispatch a task to pull or dsh.")
-    p_disp.add_argument("--to", required=True, help="Target agent: pull or dsh.")
+    p_disp = sub.add_parser("dispatch", help="Preflight and dispatch a task to an agent or pull mode.")
+    p_disp.add_argument("--to", required=True, help="Target agent id (e.g. dsh) or 'pull' for manual claim.")
+    p_disp.add_argument("--mode", choices=("pull", "spawn"), help="Override the agent's configured mode (pull is default).")
     p_disp.add_argument("--prompt-file", required=True, help="Path to markdown/text task prompt.")
-    p_disp.add_argument("--from", dest="caller", help="Caller session, e.g. codex:<thread-uuid>.")
+    p_disp.add_argument("--from", dest="caller", help="Caller session, e.g. codex:<thread-uuid> (auto-detects CODEX_THREAD_ID / AGENTBUS_CALLER).")
     p_disp.add_argument("--model", help="Rejected for dsh (headless CLI has no --model flag).")
     p_disp.add_argument("--profile", help="DSH profile (must match pinned profile).")
     p_disp.add_argument("--session-id", help="Optional DSH persisted session ID to adopt.")
@@ -1804,6 +1520,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--verify-timeout", help="Override verify timeout duration (e.g. 10m).")
     p_disp.add_argument("--max-retries", type=int, help="Override max auto-retries.")
     p_disp.add_argument("--retry-of", help="Link this run to a prior run ID.")
+    p_disp.add_argument("--dry-run", action="store_true", help="Run preflight and print the exact command(s) without creating a run.")
     p_disp.add_argument("--project", help="Explicit project ID override.")
     p_disp.set_defaults(func=_cmd_dispatch)
 
@@ -1844,6 +1561,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_why.add_argument("--json", action="store_true", help="Output JSON.")
     p_why.add_argument("--project", help="Explicit project ID override.")
     p_why.set_defaults(func=_cmd_why)
+
+    p_doctor = sub.add_parser("doctor", help="Check runtime, adapters, reaper, and registered projects.")
+    p_doctor.add_argument("--project", help="Check only this project id.")
+    p_doctor.add_argument("--json", action="store_true", help="Output JSON.")
+    p_doctor.set_defaults(func=_cmd_doctor)
+
+    p_demo = sub.add_parser("demo", help="Run an isolated fake planner + fake worker loop (no real sessions).")
+    p_demo.add_argument("--keep", action="store_true", help="Keep the temporary demo workspace for inspection.")
+    p_demo.set_defaults(func=_cmd_demo)
 
     # Hidden internal subcommands used by launchd reaper and detached wrappers.
     p_reap = sub.add_parser("_reap")

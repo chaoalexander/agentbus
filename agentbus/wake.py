@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 from typing import Any
 
-from .adapters.codex import resolve_codex_bin, send_queue_message
+from .adapters.codex import resolve_codex_bin, send_with_adapter
+from .agents import AgentsConfigError, load_agents_config
 from .events import log_event
 from .notify import notify
 from .store import connect_bus
@@ -100,7 +102,7 @@ def drain_outbox_for_project(
     Delivery semantics are explicitly at-least-once; wake messages carry wake_id + run/attempt dedupe keys.
     """
     ts = int(time.time()) if now is None else now
-    stats = {"sent": 0, "retried": 0, "dead": 0, "warned": 0}
+    stats = {"sent": 0, "retried": 0, "dead": 0, "warned": 0, "manual": 0}
 
     conn = connect_bus(project_id)
     try:
@@ -120,10 +122,30 @@ def drain_outbox_for_project(
         if not rows:
             return stats
 
-        codex_bin, codex_notes = resolve_codex_bin(codex_bin_cfg)
+        agents_cfg = None
+        agents_err: str | None = None
+        try:
+            agents_cfg = load_agents_config()
+        except AgentsConfigError as exc:
+            agents_err = str(exc)
+        codex_bin_cache: dict[str, tuple[str | None, list[str]]] = {}
 
         for ref in rows:
             oid = ref["id"]
+            item = conn.execute("SELECT * FROM outbox WHERE id = ?", (oid,)).fetchone()
+            if item is None:
+                continue
+
+            adapter = None
+            if agents_cfg is not None:
+                agent_spec = agents_cfg.get(item["target_agent"])
+                adapter = agent_spec.send if agent_spec is not None else None
+                if adapter is None:
+                    # Degrade: no send adapter declared for this agent. Never sit
+                    # pending/dead silently; mark manual, notify, print pasteable text.
+                    _mark_manual(conn, item, agents_cfg.source, ts, project_id, stats)
+                    continue
+
             conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute(
                 """
@@ -141,23 +163,53 @@ def drain_outbox_for_project(
             item = conn.execute("SELECT * FROM outbox WHERE id = ?", (oid,)).fetchone()
             conn.execute("COMMIT")
 
-            payload = json.loads(item["payload_json"])
-            if item["target_agent"] != "codex":
-                err = f"unsupported wake target agent {item['target_agent']!r}"
-                _mark_failure(conn, item, err, ts, project_id, stats)
-                continue
-            if codex_bin is None:
-                err = f"no codex binary supporting `queue --resume` ({'; '.join(codex_notes)})"
-                _mark_failure(conn, item, err, ts, project_id, stats)
+            if agents_err is not None or agents_cfg is None or adapter is None:
+                _mark_failure(
+                    conn,
+                    item,
+                    f"agents config invalid: {agents_err or 'unknown error'}",
+                    ts,
+                    project_id,
+                    stats,
+                )
                 continue
 
+            payload = json.loads(item["payload_json"])
             msg = format_wake_message(payload)
-            result = send_queue_message(
-                codex_bin=codex_bin,
-                thread_id=item["target_session_id"],
-                message=msg,
-                cwd=item["target_cwd"],
-            )
+            if adapter.kind == "codex-queue":
+                if item["target_agent"] not in codex_bin_cache:
+                    codex_bin_cache[item["target_agent"]] = resolve_codex_bin(
+                        codex_bin_cfg, adapter, base_dir=agents_cfg.base_dir
+                    )
+                codex_bin, codex_notes = codex_bin_cache[item["target_agent"]]
+                if codex_bin is None:
+                    _mark_failure(
+                        conn,
+                        item,
+                        f"no codex binary implementing the declared send adapter ({'; '.join(codex_notes)})",
+                        ts,
+                        project_id,
+                        stats,
+                    )
+                    continue
+                result = send_with_adapter(
+                    adapter,
+                    codex_bin=codex_bin,
+                    session_id=item["target_session_id"],
+                    message=msg,
+                    cwd=item["target_cwd"],
+                    context=payload,
+                )
+            else:
+                _mark_failure(
+                    conn,
+                    item,
+                    f"unsupported send adapter kind {adapter.kind!r} for agent {item['target_agent']!r}",
+                    ts,
+                    project_id,
+                    stats,
+                )
+                continue
             if result.ok:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
@@ -212,6 +264,59 @@ def drain_outbox_for_project(
         return stats
     finally:
         conn.close()
+
+
+def _mark_manual(conn, item, source: str, ts: int, project_id: str, stats: dict[str, int]) -> None:
+    """Degrade a wake whose target agent has no declared send adapter."""
+    reason = (
+        f"no send adapter for agent '{item['target_agent']}' in {source}; "
+        "paste the wake message manually into that session"
+    )
+    manual_text = ""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        cur = conn.execute(
+            "UPDATE outbox SET status = 'manual', sending_started_at = NULL, last_error = ? "
+            "WHERE id = ? AND status = 'pending'",
+            (reason[:500], item["id"]),
+        )
+        if cur.rowcount == 1:
+            payload = json.loads(item["payload_json"])
+            manual_text = format_wake_message(payload)
+            log_event(
+                conn,
+                kind="outbox_manual",
+                run_id=item["run_id"],
+                attempt_id=item["attempt_id"],
+                actor="wake",
+                data={
+                    "wake_id": item["wake_id"],
+                    "event_type": item["event_type"],
+                    "target_agent": item["target_agent"],
+                    "target_session_id": item["target_session_id"],
+                    "reason": reason,
+                    "dedupe_key": payload.get("dedupe_key"),
+                },
+                ts=ts,
+            )
+            conn.execute("COMMIT")
+        else:
+            conn.execute("ROLLBACK")
+            return
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    stats["manual"] += 1
+    notify(
+        f"agentbus [{project_id}] MANUAL WAKE",
+        f"{item['run_id']}/{item['attempt_id']}: no send adapter for '{item['target_agent']}'; paste wake text into the planner session",
+    )
+    print(
+        f"\n[agentbus] manual wake required for {item['run_id']} "
+        f"(no send adapter for agent '{item['target_agent']}')\n{manual_text}\n",
+        file=sys.stderr,
+    )
 
 
 def _mark_failure(conn, item, error_text: str, ts: int, project_id: str, stats: dict[str, int]) -> None:

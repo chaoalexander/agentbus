@@ -2,16 +2,17 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
-from ..config import DEFAULT_DSH_CANDIDATES, ensure_private_dir, project_logs_dir, write_private_file
+from ..agents import AgentsConfigError, SpawnAdapter, load_agents_config, render_argv
+from ..config import ensure_private_dir, project_logs_dir, write_private_file
 from ..events import TERMINAL_ATTEMPT_STATES, log_event
 from ..gitinfo import snapshot_git
+from ..runtime import resolve_binary
 from ..store import connect_bus, enqueue_wake_in_tx
 
 # Only exact, structured JSON reason.error.code matches are classified specifically.
@@ -22,23 +23,73 @@ _KNOWN_DSH_ERROR_CODES = {
 }
 
 
-def resolve_dsh_bin(configured: str | None = None) -> tuple[str | None, list[str]]:
-    explicit = os.environ.get("AGENTBUS_DSH_BIN") or configured
-    candidates: list[str] = []
-    if explicit:
-        candidates.append(explicit)
-    else:
-        for raw in (*DEFAULT_DSH_CANDIDATES, shutil.which("dsh")):
-            if raw and raw not in candidates:
-                candidates.append(raw)
+def resolve_dsh_bin(
+    configured: str | None = None,
+    adapter: SpawnAdapter | None = None,
+    *,
+    base_dir: Path | None = None,
+) -> tuple[str | None, list[str]]:
+    bin_spec = adapter.bin if adapter is not None else "dsh"
+    return resolve_binary(
+        bin_spec,
+        env_var="AGENTBUS_DSH_BIN",
+        project_override=configured,
+        base_dir=base_dir,
+    )
 
-    notes: list[str] = []
-    for cand in candidates:
-        p = Path(cand)
-        if p.is_file() and os.access(p, os.X_OK):
-            return cand, notes
-        notes.append(f"{cand}: not executable")
-    return None, notes
+
+def build_dsh_argv(
+    *,
+    adapter: SpawnAdapter,
+    dsh_bin: str,
+    profile: str,
+    permission_mode: str,
+    approval_policy: str,
+    project_root: Path,
+    git_common_dir: Path,
+    dsh_session_id: str | None,
+) -> tuple[list[str], list[str]]:
+    """
+    Render the declarative `spawn` adapter template into the real DSH argv.
+
+    Kind `dsh-headless` adds the required `--add-dir` entries (project root, plus
+    git common dir when it lives outside the root) and `--session-id` before the
+    trailing `-` stdin sentinel when the template did not already include them.
+    """
+    if adapter.kind != "dsh-headless":
+        raise ValueError(f"unsupported dsh spawn adapter kind: {adapter.kind!r}")
+    add_dirs = [str(project_root)]
+    common_str = str(git_common_dir)
+    try:
+        git_common_dir.relative_to(project_root)
+    except ValueError:
+        if common_str not in add_dirs:
+            add_dirs.append(common_str)
+    values = {
+        "profile": profile,
+        "permission_mode": permission_mode,
+        "approval_policy": approval_policy,
+        "project_root": str(project_root),
+        "git_common_dir": str(git_common_dir),
+        "session_id": dsh_session_id or "",
+    }
+    args = render_argv(adapter.args, values)
+    existing_add_dirs: set[str] = set()
+    for i, tok in enumerate(args):
+        if tok == "--add-dir" and i + 1 < len(args):
+            existing_add_dirs.add(args[i + 1])
+    extras: list[str] = []
+    for ad in add_dirs:
+        if ad not in existing_add_dirs:
+            extras.extend(["--add-dir", ad])
+    if dsh_session_id and "--session-id" not in args:
+        extras.extend(["--session-id", dsh_session_id])
+    if extras:
+        if args and args[-1] == "-":
+            args = args[:-1] + extras + ["-"]
+        else:
+            args = args + extras
+    return [dsh_bin, *args], add_dirs
 
 
 def verify_dsh_profile(dsh_bin: str, profile: str) -> tuple[bool, str]:
@@ -204,9 +255,11 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
         if attempt["status"] in TERMINAL_ATTEMPT_STATES or attempt["status"] == "verifying" or attempt["wake_enqueued"]:
             return 0
 
-        dsh_bin, notes = resolve_dsh_bin(proj.config.get("dsh_bin"))
         now = int(time.time())
-        if dsh_bin is None:
+
+        def _fail_spawn(summary: str, cause: str) -> int:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             conn.execute("BEGIN IMMEDIATE")
             enqueue_wake_in_tx(
                 conn,
@@ -216,9 +269,9 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
                 status="failed",
                 failure_class="unknown",
                 retryable=False,
-                summary=f"dsh binary not found at spawn time ({'; '.join(notes)})",
+                summary=summary,
                 actor="dsh",
-                cause="dsh_bin_missing",
+                cause=cause,
                 now=now,
             )
             conn.execute("COMMIT")
@@ -226,39 +279,48 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
             drain_outbox_for_project(project_id, proj.config.get("codex_bin"))
             return 1
 
+        try:
+            agents_cfg = load_agents_config()
+        except AgentsConfigError as exc:
+            return _fail_spawn(f"agents config invalid at spawn time: {exc}", "agents_config_invalid")
+        agent_spec = agents_cfg.get(run_row["target_agent"])
+        spawn_adapter = agent_spec.spawn if agent_spec is not None else None
+        if spawn_adapter is None:
+            return _fail_spawn(
+                f"no spawn adapter configured for agent '{run_row['target_agent']}' at spawn time "
+                f"(agents.toml: {agents_cfg.source})",
+                "spawn_adapter_missing",
+            )
+        dsh_bin, notes = resolve_dsh_bin(proj.config.get("dsh_bin"), spawn_adapter, base_dir=agents_cfg.base_dir)
+        if dsh_bin is None:
+            return _fail_spawn(
+                f"dsh binary not found at spawn time ({'; '.join(notes)})",
+                "dsh_bin_missing",
+            )
+
         work_dir = proj.root_path
         logs_dir = ensure_private_dir(project_logs_dir(project_id))
         cmd_path = logs_dir / f"{attempt_id}.cmd.json"
         stdout_path = logs_dir / f"{attempt_id}.stdout.jsonl"
         stderr_path = logs_dir / f"{attempt_id}.stderr.log"
 
-        add_dirs = [str(work_dir)]
-        common_str = str(proj.git_common_dir)
-        try:
-            proj.git_common_dir.relative_to(work_dir)
-        except ValueError:
-            if common_str not in add_dirs:
-                add_dirs.append(common_str)
-
         profile = run_row["target_profile"] or proj.config.get("dsh_profile") or "headless"
         perm_mode = run_row["permission_mode"] or proj.config.get("dsh_permission_mode") or "workspace-write"
         approval_policy = run_row["approval_policy"] or proj.config.get("dsh_approval_policy") or "ask"
 
-        cmd = [
-            dsh_bin,
-            "--profile",
-            profile,
-            "--json",
-            "--permission-mode",
-            perm_mode,
-            "--approval-policy",
-            approval_policy,
-        ]
-        for ad in add_dirs:
-            cmd.extend(["--add-dir", ad])
-        if run_row["dsh_session_id"]:
-            cmd.extend(["--session-id", run_row["dsh_session_id"]])
-        cmd.append("-")
+        try:
+            cmd, add_dirs = build_dsh_argv(
+                adapter=spawn_adapter,
+                dsh_bin=dsh_bin,
+                profile=profile,
+                permission_mode=perm_mode,
+                approval_policy=approval_policy,
+                project_root=proj.root_path,
+                git_common_dir=proj.git_common_dir,
+                dsh_session_id=run_row["dsh_session_id"],
+            )
+        except (AgentsConfigError, ValueError) as exc:
+            return _fail_spawn(f"failed to render spawn adapter command: {exc}", "spawn_adapter_invalid")
 
         start_snap = snapshot_git(work_dir)
         original_prompt = Path(run_row["prompt_path"]).read_text(encoding="utf-8")

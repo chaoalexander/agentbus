@@ -69,6 +69,11 @@ def derive_run_status(
             "SELECT COUNT(*) AS c FROM outbox WHERE run_id = ? AND status = 'dead'", (run_id,)
         ).fetchone()["c"]
     )
+    manual_out = int(
+        conn.execute(
+            "SELECT COUNT(*) AS c FROM outbox WHERE run_id = ? AND status = 'manual'", (run_id,)
+        ).fetchone()["c"]
+    )
     pending_out = int(
         conn.execute(
             "SELECT COUNT(*) AS c FROM outbox WHERE run_id = ? AND status IN ('pending', 'sending')",
@@ -146,6 +151,8 @@ def derive_run_status(
         flags.append("QUEUE_EXPIRED")
     if dead_out > 0:
         flags.append("DEAD_OUTBOX")
+    elif manual_out > 0:
+        flags.append("MANUAL_WAKE")
     elif pending_out > 0:
         flags.append("OUTBOX_PENDING")
     if run.get("last_wake_warning"):
@@ -161,5 +168,6 @@ def derive_run_status(
         "planner_due_at": planner_due_at,
         "queue_expired": queue_expired,
         "dead_outbox": dead_out,
+        "manual_outbox": manual_out,
         "pending_outbox": pending_out,
     }

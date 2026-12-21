@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agentbus"
 version = "0.1.0"
-description = "Minimal, project-isolated, zero-polling multi-agent task bus for macOS"
+description = "Minimal, project-isolated, zero-polling multi-agent task bus for local coding agents"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []

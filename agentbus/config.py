@@ -9,14 +9,6 @@ REAPER_LABEL = "com.agentbus.reap"
 REAPER_PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{REAPER_LABEL}.plist"
 REAPER_INTERVAL_S = 30
 
-DEFAULT_CODEX_CANDIDATES = (
-    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
-)
-DEFAULT_DSH_CANDIDATES = (
-    "/usr/local/bin/dsh",
-    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
-)
-
 DEFAULT_PROJECT_CONFIG = {
     "dsh_profile": "headless",
     "dsh_allowed_profiles": ["headless"],

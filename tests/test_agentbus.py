@@ -154,9 +154,7 @@ raise SystemExit(main())
 """,
         )
 
-        self.fake_codex = _make_exec(
-            self.bin_dir / "codex-good",
-            f"""
+        codex_body = f"""
 import json, sys, pathlib
 args = sys.argv[1:]
 if args[:2] == ["queue", "--help"]:
@@ -166,16 +164,11 @@ if args and args[0] == "queue":
     mode = pathlib.Path({str(self.codex_mode_file)!r}).read_text().strip()
     thread = args[args.index("--thread") + 1] if "--thread" in args else None
     msg = args[args.index("--message") + 1] if "--message" in args else None
-    if mode == "kill_parent":
-        import os, signal
-        os.kill(os.getppid(), signal.SIGKILL)
-        time.sleep(0.2)
-        raise SystemExit(9)
     rec = {{"args": args, "thread": thread, "message": msg, "mode": mode}}
     with open({str(self.wake_log)!r}, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec) + "\\n")
     if mode == "kill_after_log":
-        import os, signal
+        import os, signal, time
         os.kill(os.getppid(), signal.SIGKILL)
         time.sleep(0.2)
         raise SystemExit(9)
@@ -189,8 +182,10 @@ if args and args[0] == "queue":
     print(f"Queued message q1 for thread {{thread}}.")
     raise SystemExit(0)
 raise SystemExit(2)
-""",
-        )
+"""
+        self.fake_codex = _make_exec(self.bin_dir / "codex-good", codex_body)
+        # Also discoverable by bare name on PATH (runtime path discovery tests).
+        _make_exec(self.bin_dir / "codex", codex_body)
 
         self.bad_codex = _make_exec(
             self.bin_dir / "codex-no-queue",
@@ -256,6 +251,8 @@ raise SystemExit(1)
         )
 
         self._orig_env = os.environ.copy()
+        for key in ("AGENTBUS_AGENTS_TOML", "AGENTBUS_CALLER", "CODEX_THREAD_ID", "AGENTBUS_PROJECT"):
+            os.environ.pop(key, None)
         os.environ["AGENTBUS_HOME"] = str(self.home)
         os.environ["AGENTBUS_NO_NOTIFY"] = "1"
         os.environ["AGENTBUS_DISABLE_KICKSTART"] = "1"
@@ -270,10 +267,19 @@ raise SystemExit(1)
         os.environ.update(self._orig_env)
         self.tmp.cleanup()
 
-    def run_cli(self, *args: str, cwd: Path | None = None, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    def run_cli(
+        self,
+        *args: str,
+        cwd: Path | None = None,
+        env_extra: dict[str, str | None] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         env = dict(self.env)
         if env_extra:
-            env.update(env_extra)
+            for k, v in env_extra.items():
+                if v is None:
+                    env.pop(k, None)
+                else:
+                    env[k] = v
         return subprocess.run(
             [sys.executable, "-m", "agentbus", *args],
             cwd=str(cwd or self.root),
@@ -396,9 +402,9 @@ raise SystemExit(1)
         self.assertEqual(r.returncode, 2)
         self.assertEqual(json.loads(r.stderr)["error_code"], "missing_caller")
 
-        # --model rejected for DSH!
+        # --model rejected for DSH spawn!
         r = self.run_cli(
-            "dispatch", "--to", "dsh", "--model", "deepseek-flash",
+            "dispatch", "--to", "dsh", "--mode", "spawn", "--model", "deepseek-flash",
             "--from", "codex:t1", "--prompt-file", str(prompt), cwd=repo,
         )
         self.assertEqual(r.returncode, 2)
@@ -408,7 +414,7 @@ raise SystemExit(1)
 
         # desktop profile forbidden!
         r = self.run_cli(
-            "dispatch", "--to", "dsh", "--profile", "desktop",
+            "dispatch", "--to", "dsh", "--mode", "spawn", "--profile", "desktop",
             "--from", "codex:t1", "--prompt-file", str(prompt), cwd=repo,
         )
         self.assertEqual(r.returncode, 2)
@@ -416,7 +422,7 @@ raise SystemExit(1)
 
         # unpinned profile rejected!
         r = self.run_cli(
-            "dispatch", "--to", "dsh", "--profile", "custom",
+            "dispatch", "--to", "dsh", "--mode", "spawn", "--profile", "custom",
             "--from", "codex:t1", "--prompt-file", str(prompt), cwd=repo,
         )
         self.assertEqual(r.returncode, 2)
@@ -976,7 +982,7 @@ raise SystemExit(1)
 
         # 2b) Running spawn: local process group is actually killed and wrapper cannot overwrite state.
         self.dsh_mode_file.write_text("sleep_clean", encoding="utf-8")
-        r3 = json.loads(self.run_cli("dispatch", "--to", "dsh", "--from", "codex:cx3", "--prompt-file", str(prompt), cwd=repo).stdout)
+        r3 = json.loads(self.run_cli("dispatch", "--to", "dsh", "--mode", "spawn", "--from", "codex:cx3", "--prompt-file", str(prompt), cwd=repo).stdout)
         conn = connect_bus("cancelp")
         self.wait_for(
             lambda: (conn.execute("SELECT status, worker_pid FROM attempts WHERE attempt_id=?", (r3["attempt_id"],)).fetchone() or {})["status"] == "running"
@@ -1314,7 +1320,7 @@ raise SystemExit(1)
 
     def test_waiting_planner_stalled_and_clear(self) -> None:
         repo = _init_git_repo(self.root / "stall")
-        self.assertEqual(self.run_cli("init", "--planner-grace", "1s", cwd=repo).returncode, 0)
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
         proj = get_project("stall")
         assert proj is not None
         prompt = self.root / "p.md"
@@ -1324,9 +1330,15 @@ raise SystemExit(1)
         c = json.loads(self.run_cli("claim", "--json", cwd=repo).stdout)
         self.run_cli("done", "--token", c["attempt_token"], "--status", "succeeded", cwd=repo)
         self.wait_for(lambda: len(self.read_wakes()) == 1)
-        self.assertIn("WAITING_PLANNER", self._why(d["run_id"], repo)["derived"]["flags"])
+        self.assertEqual(self._why(d["run_id"], repo)["derived"]["flags"], ["WAITING_PLANNER"])
 
-        time.sleep(1.15)
+        # Move the delivery past planner_grace_s (600s default) deterministically.
+        conn = connect_bus("stall")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("UPDATE outbox SET sent_at = sent_at - 700 WHERE run_id = ?", (d["run_id"],))
+        conn.execute("UPDATE events SET ts = ts - 700 WHERE run_id = ? AND kind = 'outbox_sent'", (d["run_id"],))
+        conn.execute("COMMIT")
+        conn.close()
         why_stalled = self._why(d["run_id"], repo)
         self.assertEqual(why_stalled["derived"]["flags"], ["STALLED"])
         self.assertTrue(why_stalled["derived"]["stalled"])
@@ -1348,6 +1360,321 @@ raise SystemExit(1)
         self.assertEqual(why_after["derived"]["flags"], [])
         self.assertIn("planner_wait_cleared", [e["kind"] for e in why_after["timeline"]])
 
+    def test_caller_autodetect_codex_thread_id_and_explicit_override(self) -> None:
+        repo = _init_git_repo(self.root / "caller")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        prompt = self.root / "p.md"
+        prompt.write_text("Caller\n", encoding="utf-8")
+
+        auto = json.loads(
+            self.run_cli(
+                "dispatch", "--to", "pull", "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+                env_extra={"CODEX_THREAD_ID": "019a-auto-thread"},
+            ).stdout
+        )
+        self.assertEqual(auto["caller"], "codex:019a-auto-thread")
+
+        explicit = json.loads(
+            self.run_cli(
+                "dispatch", "--to", "pull", "--from", "codex:explicit-thread", "--prompt-file", str(prompt),
+                "--dry-run", cwd=repo, env_extra={"CODEX_THREAD_ID": "019a-auto-thread"},
+            ).stdout
+        )
+        self.assertEqual(explicit["caller"], "codex:explicit-thread")
+
+        via_env = json.loads(
+            self.run_cli(
+                "dispatch", "--to", "pull", "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+                env_extra={"AGENTBUS_CALLER": "codex:env-thread", "CODEX_THREAD_ID": "019a-auto-thread"},
+            ).stdout
+        )
+        self.assertEqual(via_env["caller"], "codex:env-thread")
+
+        dispatched = json.loads(
+            self.run_cli(
+                "dispatch", "--to", "pull", "--prompt-file", str(prompt), cwd=repo,
+                env_extra={"CODEX_THREAD_ID": "019a-real-thread"},
+            ).stdout
+        )
+        self.assertEqual(dispatched["caller"], "codex:019a-real-thread")
+        why = self._why(dispatched["run_id"], repo)
+        self.assertEqual(why["run"]["caller_session_id"], "019a-real-thread")
+
+        # Missing everywhere still fails closed; fix text explains the MCP caveat.
+        none = self.run_cli("dispatch", "--to", "pull", "--prompt-file", str(prompt), cwd=repo)
+        self.assertEqual(none.returncode, 2)
+        err = json.loads(none.stderr)
+        self.assertEqual(err["error_code"], "missing_caller")
+        self.assertIn("MCP", err["fix_command"])
+
+        conflict = self.run_cli(
+            "dispatch", "--to", "pull", "--mode", "spawn", "--from", "codex:x",
+            "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+        )
+        self.assertEqual(conflict.returncode, 2)
+        self.assertEqual(json.loads(conflict.stderr)["error_code"], "mode_conflict")
+
+    def test_agents_toml_modes_degrade_dry_run_and_manual_wake(self) -> None:
+        repo = _init_git_repo(self.root / "modes")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        prompt = self.root / "m.md"
+        prompt.write_text("Modes\n", encoding="utf-8")
+
+        # Built-in agents.toml: DSH defaults to pull (pull is the default for every agent).
+        dry_pull = self.run_cli(
+            "dispatch", "--to", "dsh", "--from", "codex:tm", "--prompt-file", str(prompt), "--dry-run", cwd=repo
+        )
+        self.assertEqual(dry_pull.returncode, 0, dry_pull.stderr)
+        dp = json.loads(dry_pull.stdout)
+        self.assertTrue(dp["dry_run"])
+        self.assertEqual(dp["requested_mode"], "pull")
+        self.assertEqual(dp["dispatch_mode"], "pull")
+        self.assertNotIn("spawn_command", dp)
+        self.assertIn("claim --project modes", dp["claim_command"])
+        self.assertEqual(dp["agents_source"], "builtin")
+        # dry-run created neither a run nor a prompt copy.
+        self.assertEqual(json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)["runs"], [])
+        prompts_dir = self.home / "projects" / "modes" / "prompts"
+        self.assertEqual(list(prompts_dir.glob("*.md")) if prompts_dir.exists() else [], [])
+
+        # Spawn dry-run prints the exact resolved argv (session id inserted before stdin sentinel).
+        dry_spawn = self.run_cli(
+            "dispatch", "--to", "dsh", "--mode", "spawn", "--from", "codex:tm",
+            "--session-id", "sid-1", "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+        )
+        self.assertEqual(dry_spawn.returncode, 0, dry_spawn.stderr)
+        ds = json.loads(dry_spawn.stdout)
+        cmd = ds["spawn_command"]
+        self.assertEqual(cmd[0], str(self.fake_dsh))
+        self.assertEqual(cmd[-1], "-")
+        self.assertEqual(cmd[cmd.index("--session-id") + 1], "sid-1")
+        self.assertEqual(cmd[cmd.index("--add-dir") + 1], str(repo.resolve()))
+        self.assertIn(str(self.fake_dsh), ds["spawn_command_shell"])
+        self.assertEqual(json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)["runs"], [])
+
+        # Runtime path discovery: with env overrides unset, PATH binaries are found.
+        dry_path = self.run_cli(
+            "dispatch", "--to", "dsh", "--mode", "spawn", "--from", "codex:tm",
+            "--prompt-file", str(prompt), "--dry-run", cwd=repo,
+            env_extra={"AGENTBUS_DSH_BIN": None, "AGENTBUS_CODEX_BIN": None},
+        )
+        self.assertEqual(dry_path.returncode, 0, dry_path.stderr)
+        self.assertEqual(json.loads(dry_path.stdout)["spawn_command"][0], str(self.bin_dir / "dsh"))
+
+        # Default --to dsh is a manual pull task (claimable by the dsh worker window).
+        d_dsh = json.loads(
+            self.run_cli("dispatch", "--to", "dsh", "--from", "codex:tm", "--prompt-file", str(prompt), cwd=repo).stdout
+        )
+        self.assertEqual(d_dsh["dispatch_mode"], "pull")
+        self.assertEqual(d_dsh["target_agent"], "dsh")
+        c_dsh = json.loads(
+            self.run_cli(
+                "claim", "--project", "modes", "--run", d_dsh["run_id"], "--agent", "dsh", "--json", cwd=repo
+            ).stdout
+        )
+        self.assertEqual(c_dsh["run_id"], d_dsh["run_id"])
+        self.assertEqual(
+            self.run_cli(
+                "done", "--project", "modes", "--token", c_dsh["attempt_token"],
+                "--status", "succeeded", "--summary", "dsh pull ok", cwd=repo,
+            ).returncode,
+            0,
+        )
+        self.wait_for(lambda: len(self.read_wakes()) == 1)
+        self.assertEqual(self.read_wakes()[0]["thread"], "tm")
+
+        # Custom agents.toml without spawn/send adapters -> degradation, never silent failure.
+        degrade_toml = self.root / "agents-degrade.toml"
+        degrade_toml.write_text(
+            'version = 1\n\n[agents.codex]\nmode = "pull"\n\n[agents.dsh]\nmode = "pull"\n',
+            encoding="utf-8",
+        )
+        env_deg = {"AGENTBUS_AGENTS_TOML": str(degrade_toml)}
+        dd_out = self.run_cli(
+            "dispatch", "--to", "dsh", "--mode", "spawn", "--from", "codex:deg",
+            "--prompt-file", str(prompt), cwd=repo, env_extra=env_deg,
+        )
+        self.assertEqual(dd_out.returncode, 0, dd_out.stderr)
+        dd = json.loads(dd_out.stdout)
+        self.assertEqual(dd["requested_mode"], "spawn")
+        self.assertEqual(dd["dispatch_mode"], "pull")
+        self.assertIn("spawn adapter for 'dsh' is not configured", dd["degraded"])
+        self.assertIn("spawn adapter for 'dsh' is not configured", dd["warnings"][0])
+        self.assertNotIn("spawn_wrapper_pid", dd)
+        conn = connect_bus("modes")
+        row = conn.execute("SELECT dispatch_mode, status FROM attempts WHERE attempt_id = ?", (dd["attempt_id"],)).fetchone()
+        conn.close()
+        self.assertEqual((row["dispatch_mode"], row["status"]), ("pull", "queued"))
+
+        # Spawn-only flags are rejected instead of silently ignored when spawn degrades to pull.
+        bad_flag = self.run_cli(
+            "dispatch", "--to", "dsh", "--mode", "spawn", "--profile", "headless", "--from", "codex:deg",
+            "--prompt-file", str(prompt), cwd=repo, env_extra=env_deg,
+        )
+        self.assertEqual(bad_flag.returncode, 2)
+        self.assertEqual(json.loads(bad_flag.stderr)["error_code"], "spawn_flag_unused")
+
+        # Completing a run whose caller has no send adapter degrades to MANUAL_WAKE + pasteable text.
+        c_man = json.loads(
+            self.run_cli(
+                "claim", "--project", "modes", "--run", dd["run_id"], "--agent", "w1", "--json",
+                cwd=repo, env_extra=env_deg,
+            ).stdout
+        )
+        done_man = self.run_cli(
+            "done", "--project", "modes", "--token", c_man["attempt_token"], "--status", "succeeded",
+            "--summary", "manual wake test", cwd=repo, env_extra=env_deg,
+        )
+        self.assertEqual(done_man.returncode, 0, done_man.stderr)
+        self.assertEqual(json.loads(done_man.stdout)["outbox_flushed"]["manual"], 1)
+        self.assertIn("manual wake required", done_man.stderr)
+        self.assertIn("status=SUCCEEDED", done_man.stderr)
+        self.assertIn(f"dedupe_key={dd['run_id']}/{c_man['attempt_id']}", done_man.stderr)
+
+        why_m = self._why(dd["run_id"], repo)
+        self.assertEqual(why_m["derived"]["flags"], ["MANUAL_WAKE"])
+        self.assertEqual(why_m["derived"]["manual_outbox"], 1)
+        self.assertEqual(why_m["outbox"][0]["status"], "manual")
+        self.assertEqual(why_m["outbox"][0]["attempts"], 0)
+        self.assertIn("status=SUCCEEDED", why_m["outbox"][0]["paste_text"])
+        self.assertTrue(any("no send adapter" in x for x in why_m["diagnosis"]["reasons"]))
+        self.assertIn("outbox_manual", [e["kind"] for e in why_m["timeline"]])
+        why_text = self.run_cli("why", dd["run_id"], cwd=repo)
+        self.assertEqual(why_text.returncode, 0, why_text.stderr)
+        self.assertIn("WAKE TEXT (paste manually)", why_text.stdout)
+        self.assertIn(f"[ACTION_REQUIRED] agentbus run={dd['run_id']}", why_text.stdout)
+        self.assertIn("MANUAL_WAKE", why_text.stdout)
+        ls_m = json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)
+        self.assertIn("MANUAL_WAKE", [r for r in ls_m["runs"] if r["run_id"] == dd["run_id"]][0]["flags"])
+
+        # Manual rows are terminal degradations: never retried to dead, never re-printed.
+        ls_again = self.run_cli("ls", "--json", cwd=repo, env_extra=env_deg)
+        self.assertEqual(ls_again.stderr.strip(), "")
+        stats_manual = reap_project(get_project("modes"), now=int(time.time()) + 3600)
+        self.assertEqual((stats_manual["outbox_dead"], stats_manual["outbox_sent"]), (0, 0))
+        why_after = self._why(dd["run_id"], repo)
+        self.assertEqual(why_after["outbox"][0]["status"], "manual")
+        self.assertEqual(why_after["outbox"][0]["attempts"], 0)
+
+        # Declarative per-agent mode + custom spawn argv template are honored.
+        custom_toml = self.root / "agents-custom.toml"
+        custom_toml.write_text(
+            f"""version = 1
+
+[agents.codex]
+mode = "pull"
+
+[agents.codex.send]
+kind = "codex-queue"
+bin = {json.dumps(str(self.fake_codex))}
+args = ["queue", "--thread", "{{session_id}}", "--message", "{{message}}", "--resume"]
+probe_args = ["queue", "--help"]
+probe_require = ["--thread", "--resume"]
+
+[agents.dsh]
+mode = "spawn"
+
+[agents.dsh.spawn]
+kind = "dsh-headless"
+bin = {json.dumps(str(self.fake_dsh))}
+args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission_mode}}", "--approval-policy", "{{approval_policy}}", "--add-dir", "{{project_root}}", "--custom-flag", "{{profile}}", "-"]
+""",
+            encoding="utf-8",
+        )
+        dry_custom = json.loads(
+            self.run_cli(
+                "dispatch", "--to", "dsh", "--from", "codex:tm", "--prompt-file", str(prompt), "--dry-run",
+                cwd=repo, env_extra={"AGENTBUS_AGENTS_TOML": str(custom_toml)},
+            ).stdout
+        )
+        self.assertEqual(dry_custom["requested_mode"], "spawn")
+        self.assertEqual(dry_custom["dispatch_mode"], "spawn")
+        self.assertIn("--custom-flag", dry_custom["spawn_command"])
+        self.assertEqual(
+            dry_custom["spawn_command"][dry_custom["spawn_command"].index("--custom-flag") + 1], "headless"
+        )
+
+        # Invalid / missing / unsupported agent config fails closed with agents_config_invalid.
+        bad_toml = self.root / "agents-bad.toml"
+        bad_toml.write_text('[agents.dsh]\nmode = "host"\n', encoding="utf-8")
+        r_bad = self.run_cli(
+            "dispatch", "--to", "pull", "--from", "codex:tm", "--prompt-file", str(prompt), "--dry-run",
+            cwd=repo, env_extra={"AGENTBUS_AGENTS_TOML": str(bad_toml)},
+        )
+        self.assertEqual(r_bad.returncode, 2)
+        self.assertEqual(json.loads(r_bad.stderr)["error_code"], "agents_config_invalid")
+        self.assertIn("not supported", json.loads(r_bad.stderr)["message"])
+        r_missing = self.run_cli(
+            "dispatch", "--to", "pull", "--from", "codex:tm", "--prompt-file", str(prompt), "--dry-run",
+            cwd=repo, env_extra={"AGENTBUS_AGENTS_TOML": str(self.root / "nope.toml")},
+        )
+        self.assertEqual(r_missing.returncode, 2)
+        self.assertEqual(json.loads(r_missing.stderr)["error_code"], "agents_config_invalid")
+
+    def test_doctor_json_checks_and_failures(self) -> None:
+        repo = _init_git_repo(self.root / "doc")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        res = self.run_cli("doctor", "--json", cwd=repo)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["agents_config_source"], "builtin")
+        checks = {(c["area"], c["name"]): c for c in data["checks"]}
+        self.assertEqual(checks[("runtime", "python")]["status"], "ok")
+        self.assertEqual(checks[("agents", "config")]["status"], "ok")
+        self.assertIn("codex", checks[("agents", "config")]["data"]["agents"])
+        self.assertEqual(checks[("agents", "codex.send")]["status"], "ok")
+        self.assertEqual(checks[("agents", "dsh.spawn")]["status"], "ok")
+        # Built-in dsh has no send adapter declared -> explicit warn about manual degradation.
+        self.assertEqual(checks[("agents", "dsh.send")]["status"], "warn")
+        reaper_checks = [c for c in data["checks"] if c["area"] == "reaper"]
+        self.assertTrue(reaper_checks)
+        self.assertTrue(all(c["status"] in ("ok", "warn") for c in reaper_checks))
+        self.assertEqual(checks[("projects", "doc")]["status"], "ok")
+        self.assertEqual(checks[("projects", "doc")]["data"]["runs"], 0)
+        self.assertEqual(checks[("caller", "env")]["status"], "ok")
+        self.assertEqual(data["summary"]["fail"], 0)
+
+        text = self.run_cli("doctor", cwd=repo)
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assertIn("agentbus doctor", text.stdout)
+        self.assertIn("[OK", text.stdout)
+        self.assertIn("summary: OK", text.stdout)
+
+        # Broken explicit codex binary -> doctor fails (exit 1) with a fix command.
+        broken = self.run_cli(
+            "doctor", "--json", cwd=repo, env_extra={"AGENTBUS_CODEX_BIN": str(self.bad_codex)}
+        )
+        self.assertEqual(broken.returncode, 1)
+        bdata = json.loads(broken.stdout)
+        self.assertFalse(bdata["ok"])
+        bchecks = {(c["area"], c["name"]): c for c in bdata["checks"]}
+        self.assertEqual(bchecks[("agents", "codex.send")]["status"], "fail")
+        self.assertIn("AGENTBUS_CODEX_BIN", bchecks[("agents", "codex.send")]["fix"])
+
+        # Broken agents.toml -> fail check; doctor still renders the other areas.
+        bad = self.root / "doc-bad.toml"
+        bad.write_text("[agents.dsh]\nmode = 'host'\n", encoding="utf-8")
+        bad_run = self.run_cli("doctor", "--json", cwd=repo, env_extra={"AGENTBUS_AGENTS_TOML": str(bad)})
+        self.assertEqual(bad_run.returncode, 1)
+        bc = {(c["area"], c["name"]): c for c in json.loads(bad_run.stdout)["checks"]}
+        self.assertEqual(bc[("agents", "config")]["status"], "fail")
+
+        unknown = self.run_cli("doctor", "--project", "nope", "--json", cwd=repo)
+        self.assertEqual(unknown.returncode, 1)
+
+    def test_demo_fake_planner_and_worker_loop(self) -> None:
+        res = self.run_cli("demo")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("demo OK", res.stdout)
+        self.assertIn("[ACTION_REQUIRED] agentbus run=demo-0001", res.stdout)
+        self.assertIn("thread=demo-thread", res.stdout)
+        self.assertIn("RUN demo-0001  state=succeeded", res.stdout)
+        self.assertIn("mode=spawn", res.stdout)
+        self.assertIn("verification_finished", res.stdout)
+        self.assertIn("outbox_sent", res.stdout)
+        self.assertNotIn("workspace kept", res.stdout)
+
     def test_dsh_spawn_adapter_structured_only_and_retry_safety(self) -> None:
         repo = _init_git_repo(self.root / "dshproj")
         self.assertEqual(self.run_cli("init", "--max-retries", "1", cwd=repo).returncode, 0)
@@ -1358,7 +1685,7 @@ raise SystemExit(1)
 
         # Mode A: MISSING_CREDENTIAL (with Electron stderr noise ignored).
         self.dsh_mode_file.write_text("missing_cred", encoding="utf-8")
-        d1 = json.loads(self.run_cli("dispatch", "--to", "dsh", "--from", "codex:td", "--prompt-file", str(prompt), cwd=repo).stdout)
+        d1 = json.loads(self.run_cli("dispatch", "--to", "dsh", "--mode", "spawn", "--from", "codex:td", "--prompt-file", str(prompt), cwd=repo).stdout)
         self.wait_for(lambda: len(self.read_wakes()) == 1)
         m1 = self.read_wakes()[0]["message"]
         self.assertIn("status=FAILED", m1)
@@ -1371,7 +1698,7 @@ raise SystemExit(1)
 
         # Mode B: session.lock JSON error without code -> classified as `unknown`, never guessed retryable.
         self.dsh_mode_file.write_text("session_locked", encoding="utf-8")
-        self.run_cli("dispatch", "--to", "dsh", "--session-id", "session-live", "--from", "codex:td", "--prompt-file", str(prompt), cwd=repo)
+        self.run_cli("dispatch", "--to", "dsh", "--mode", "spawn", "--session-id", "session-live", "--from", "codex:td", "--prompt-file", str(prompt), cwd=repo)
         self.wait_for(lambda: len(self.read_wakes()) == 2)
         m2 = self.read_wakes()[1]["message"]
         self.assertIn("status=FAILED", m2)
@@ -1380,7 +1707,7 @@ raise SystemExit(1)
 
         # Mode C: commit + exit 0 without calling `agentbus done` -> ORPHANED (never SUCCEEDED!).
         self.dsh_mode_file.write_text("commit_no_done", encoding="utf-8")
-        self.run_cli("dispatch", "--to", "dsh", "--from", "codex:td", "--prompt-file", str(prompt), cwd=repo)
+        self.run_cli("dispatch", "--to", "dsh", "--mode", "spawn", "--from", "codex:td", "--prompt-file", str(prompt), cwd=repo)
         self.wait_for(lambda: len(self.read_wakes()) == 3)
         m3 = self.read_wakes()[2]["message"]
         self.assertIn("status=ORPHANED", m3)
@@ -1388,13 +1715,13 @@ raise SystemExit(1)
 
         # Mode D: fake dsh calls `agentbus done --token` -> SUCCEEDED.
         self.dsh_mode_file.write_text("call_done", encoding="utf-8")
-        self.run_cli("dispatch", "--to", "dsh", "--from", "codex:td", "--prompt-file", str(prompt), cwd=repo)
+        self.run_cli("dispatch", "--to", "dsh", "--mode", "spawn", "--from", "codex:td", "--prompt-file", str(prompt), cwd=repo)
         self.wait_for(lambda: len(self.read_wakes()) == 4)
         self.assertIn("status=SUCCEEDED", self.read_wakes()[3]["message"])
 
         # Mode E1: spawn timeout on CLEAN repo -> auto-retries once!
         self.dsh_mode_file.write_text("sleep_clean", encoding="utf-8")
-        d5 = json.loads(self.run_cli("dispatch", "--to", "dsh", "--from", "codex:td", "--lease", "1s", "--prompt-file", str(prompt), cwd=repo).stdout)
+        d5 = json.loads(self.run_cli("dispatch", "--to", "dsh", "--mode", "spawn", "--from", "codex:td", "--lease", "1s", "--prompt-file", str(prompt), cwd=repo).stdout)
         conn = connect_bus("dshproj")
         self.wait_for(lambda: conn.execute("SELECT status FROM attempts WHERE attempt_id=?", (d5["attempt_id"],)).fetchone()["status"] == "running")
         conn.close()
@@ -1405,7 +1732,7 @@ raise SystemExit(1)
 
         # Mode E2: spawn timeout on DIRTY repo -> skips auto-retry and wakes planner immediately!
         self.dsh_mode_file.write_text("sleep_dirty", encoding="utf-8")
-        d6 = json.loads(self.run_cli("dispatch", "--to", "dsh", "--from", "codex:td", "--lease", "1s", "--prompt-file", str(prompt), cwd=repo).stdout)
+        d6 = json.loads(self.run_cli("dispatch", "--to", "dsh", "--mode", "spawn", "--from", "codex:td", "--lease", "1s", "--prompt-file", str(prompt), cwd=repo).stdout)
         self.wait_for(lambda: (repo / "partial.txt").exists())
         rs2 = reap_project(proj, now=int(time.time()) + 10)
         self.assertEqual(rs2["auto_retries"], 0)

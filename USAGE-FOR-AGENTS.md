@@ -1,70 +1,89 @@
 # agentbus Usage for Agents
 
-Project-isolated, zero-polling task bus for macOS. Always run inside the target git repository (or pass `--project <id>`). Outside a registered repo, every command fails closed.
+Project-isolated, zero-polling task bus for local coding agents. Run inside the target git repository or pass `--project <id>`; anywhere else commands fail closed.
 
-## Public Commands
+Agents only need four commands: **`dispatch`**, **`claim`**, **`done`**, **`ls`**. Human operators use `init`, `cancel`, `doctor`, and `why` — those are documented separately in [USAGE-FOR-HUMANS.md](USAGE-FOR-HUMANS.md).
 
-1. **Register current repo (once per project)**
-   ```bash
-   agentbus init [alias] [--install-reaper]
-   ```
-   Defaults: `dsh_profile=headless`, `dsh_permission_mode=workspace-write`, `dsh_approval_policy=ask`, `lease=30m`, `queue_timeout=60m` (`--queue-timeout`), `verify_timeout=10m`, `planner_grace=10m`, `max_auto_retries=1`.
+## Caller identity (`caller_session_id`)
 
-2. **Dispatch a task (returns immediately — stop your turn and wait for wake)**
-   ```bash
-   # Headless DSH worker (do NOT pass --model; DSH has no --model flag)
-   agentbus dispatch --to dsh --from codex:<thread-uuid> --prompt-file task.md [--verify "<cmd>"] [--queue-timeout 10m]
+`dispatch` needs to know who to wake: `<agent>:<session_id>`, currently `codex:<thread-uuid>`.
 
-   # Manual desktop window (pull mode — prints claim command, sends macOS notification)
-   agentbus dispatch --to pull --from codex:<thread-uuid> --prompt-file task.md [--verify "<cmd>"] [--queue-timeout 10m]
-   ```
-   If `AGENTBUS_CALLER=codex:<thread-uuid>` is exported in your environment, you may omit `--from`.
-   On preflight error (exit code `2`), read the JSON `error_code` and `fix_command` and retry in the same turn.
-   A task nobody claims before `queued_until` becomes `TIMEOUT` (`failure_class=queue_timeout`) and wakes the caller — it never sits queued silently.
+Precedence:
+1. `--from codex:<thread-uuid>` (explicit, always wins)
+2. `AGENTBUS_CALLER=codex:<thread-uuid>` (exported env)
+3. `CODEX_THREAD_ID` auto-detected — Codex injects this into shell-tool subprocesses, so plain Codex shell calls can omit `--from`.
 
-3. **Claim a queued pull task or manually resume an existing run**
-   ```bash
-   agentbus claim [--run <run-id>] [--agent dsh] [--session <sid>] [--force]
-   ```
-   Prints the prompt and **copy-pasteable `agentbus done --token <TOKEN> ...` commands**.
-   `claim` is atomic: concurrent claims on the same task have exactly one winner; losers get `no_pull_task` or `claim_lost`.
-   `--run <run-id>` creates a new attempt and inherits the original caller callback (works for terminal runs and, with `--force`, cancelled runs or active attempts to supersede).
-   If the queued attempt already expired, `claim --run <run-id>` returns `queue_expired` (exit 1) and records `TIMEOUT`; auto `claim` skips expired tasks and picks the next valid one.
-   A queued `spawn` (dsh) attempt requires `--force` to supersede.
+**MCP caveat:** MCP resident servers are long-lived processes that do **not** inherit `CODEX_THREAD_ID`; they must pass `--from codex:<thread-uuid>` explicitly (or export `AGENTBUS_CALLER`). With none of the three present, `dispatch` fails closed with `missing_caller` (exit 2).
 
-4. **Report completion (token required; never guess active attempt)**
-   ```bash
-   agentbus done --token <ATTEMPT_TOKEN> --status succeeded|failed|blocked \
-     --summary "<one-line outcome>" [--commit <sha>] [--evidence <log-path>]
-   ```
-   - Never report `succeeded` if required steps or tests failed.
-   - If you exit without calling `agentbus done`, the run becomes `ORPHANED` or `TIMEOUT` (never `SUCCEEDED`).
-   - Duplicate `done` on an already-recorded attempt is ignored without sending another wake.
-   - Late `done` after `TIMEOUT`, `cancelled`, or preemption is rejected (`attempt_already_closed`): run `agentbus claim --run <run-id>` first to open a new attempt (add `--force` if the run is cancelled).
+## 1. `dispatch` — hand off a task, then stop your turn
 
-5. **Inspect status**
-   ```bash
-   agentbus ls [--all] [--json]
-   ```
-   Flags are derived from the event log + outbox: `WAITING_PLANNER`, `STALLED`, `QUEUE_EXPIRED`, `OUTBOX_PENDING`, `DEAD_OUTBOX`, `RESUME_WARN`.
+```bash
+# Default: pull mode (manual claim inside the target agent's live window)
+agentbus dispatch --to dsh --prompt-file task.md [--verify "<cmd>"] [--queue-timeout 10m]
 
-6. **Explain a run (full causal timeline + diagnosis)**
-   ```bash
-   agentbus why <run-id> [--json]
-   ```
-   Shows run/attempt state, derived flags, every recorded event in order, outbox delivery attempts, a plain-language `DIAGNOSIS`, and copyable `NEXT` commands. Use this before retrying, resuming, or cancelling a run.
+# Opt-in spawn mode: agentbus launches a fresh headless worker (only if a spawn adapter is configured)
+agentbus dispatch --to dsh --mode spawn --prompt-file task.md [--verify "<cmd>"]
 
-7. **Cancel a run**
-   ```bash
-   agentbus cancel --run <run-id> [--reason "<text>"]
-   ```
-   - `queued`: cancelled immediately, never claimable, no wake (`outcome=cancelled_queued`).
-   - `running` / `verifying`: token is invalidated in the DB first, then local worker/verify process groups are terminated; late `done` is rejected; no wake (`outcome=cancelled_active`).
-   - terminal: `cancelled` is idempotent (`already_cancelled`); any other terminal state is refused with `run_not_cancellable` (history is immutable). Reopen a cancelled run only with `claim --run <run-id> --force`.
+# Generic manual pull target
+agentbus dispatch --to pull --prompt-file task.md
+
+# Print the exact command that would run; creates no run and sends no wake
+agentbus dispatch --to dsh --mode spawn --prompt-file task.md --dry-run
+```
+
+- **`pull` is the default for every agent** (`agents.toml` can set `mode = "spawn"` per agent). `--mode spawn` without a configured spawn adapter **degrades to pull**: the JSON output reports `requested_mode: "spawn"`, `dispatch_mode: "pull"`, and a `degraded` reason. Spawn-only flags (`--model`, `--profile`, `--session-id`, `--permission-mode`, `--approval-policy`) are rejected in pull mode rather than silently ignored.
+- `--model` is always rejected for DSH: its headless CLI has no `--model` flag; model choice is pinned by profile.
+- Every task must be claimed before `queued_until` (`--queue-timeout`, default 60m). If nobody claims it, the reaper or the next `claim` records `TIMEOUT` (`failure_class=queue_timeout`) and wakes the caller — nothing waits silently.
+- If the caller agent has no `send` adapter declared, dispatch still succeeds and adds a warning: terminal wakes will degrade to notification + pasteable text (`MANUAL_WAKE`).
+- On preflight error (exit code `2`), read the JSON `error_code` and `fix_command` and retry in the same turn.
+
+## 2. `claim` — take a queued pull task or resume a run
+
+```bash
+agentbus claim [--run <run-id>] [--agent <name>] [--session <sid>] [--json] [--force]
+```
+
+- Without `--run`, claims the oldest queued pull task. Claiming is atomic: concurrent claims have exactly one winner; losers get `no_pull_task` or `claim_lost`.
+- With `--run <run-id>`, opens a new attempt on that run (resume) and keeps the original caller callback. Works for terminal runs; add `--force` to reopen a cancelled run or supersede an active attempt.
+- Expired queued tasks are never handed out: explicit `claim --run` returns `queue_expired` (exit 1) and records the timeout; auto `claim` expires expired heads and continues to the next valid task.
+- Queued `spawn` attempts belong to their wrapper and need `--force` (`attempt_not_claimable` otherwise).
+- Prints the prompt and **copy-pasteable `agentbus done --token <TOKEN> ...` commands**.
+
+## 3. `done` — report the outcome with the attempt token
+
+```bash
+agentbus done --token <ATTEMPT_TOKEN> --status succeeded|failed|blocked \
+  --summary "<one-line outcome>" [--commit <sha>] [--evidence <log-path>]
+```
+
+- Use the token printed by `claim` (or injected in a spawn prompt). Never guess the active attempt.
+- Never report `succeeded` if required steps or tests failed.
+- Exiting without calling `done` yields `ORPHANED` or `TIMEOUT`, never `SUCCEEDED`.
+- Duplicate `done` for the same recorded attempt is ignored without sending another wake.
+- Late `done` after `TIMEOUT`, cancellation, or preemption is rejected (`attempt_already_closed`): `claim --run <run-id>` first to open a new attempt (add `--force` if the run was cancelled).
+- When the caller has no `send` adapter, `done` still records the outcome, marks the wake `manual` (`MANUAL_WAKE`), notifies, and prints the pasteable wake text to stderr.
+
+## 4. `ls` — inspect status
+
+```bash
+agentbus ls [--all] [--json] [--project <id>]
+```
+
+Flags are derived from the event log and outbox:
+
+| Flag | Meaning |
+|---|---|
+| `WAITING_PLANNER` | terminal wake delivered; waiting for that caller to act within `planner_grace_s` |
+| `STALLED` | `WAITING_PLANNER` passed `planner_grace_s`; reaper records a `stalled_alert` |
+| `QUEUE_EXPIRED` | queued attempt passed `queued_until`; reaper/claim will mark `TIMEOUT` |
+| `OUTBOX_PENDING` | wake delivery pending or being retried |
+| `DEAD_OUTBOX` | wake delivery exhausted retries; fix the channel and act manually |
+| `MANUAL_WAKE` | no `send` adapter for the target agent; wake text must be pasted manually |
+| `RESUME_WARN` | codex accepted the wake but its `--resume` emitted a warning |
 
 ## Handling `ACTION_REQUIRED` Wake Messages
 
-Wake delivery is **at-least-once** (via `codex queue --thread ... --resume`). Every message carries:
+Wake delivery is **at-least-once**. Every message carries:
 - `wake_id` and `dedupe_key=<run_id>/<attempt_id>` — **if you already handled that key, ignore the duplicate**.
-- `status`, `failure_class`, `retryable`, `git` delta, `evidence` path, and `next_action` commands.
+- `status`, `failure_class`, `retryable`, git delta, evidence path, and `next_action` commands.
 - Even failures (`FAILED`, `GATE_FAILED`, `BLOCKED`, `TIMEOUT`, `ORPHANED`) wake the caller once with evidence.

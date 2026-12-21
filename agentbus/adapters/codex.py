@@ -1,14 +1,17 @@
 from __future__ import annotations
 
-import os
-import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from ..config import DEFAULT_CODEX_CANDIDATES
+from ..agents import SendAdapter, render_argv
+from ..runtime import is_executable_file, iter_binary_candidates
 
 RESUME_WARNING_MARKER = "Warning: message was queued, but could not resume thread"
+
+_DEFAULT_PROBE_ARGS = ("queue", "--help")
+_DEFAULT_PROBE_REQUIRE = ("--thread", "--resume")
 
 
 @dataclass(frozen=True)
@@ -21,10 +24,10 @@ class SendResult:
     error: str | None = None
 
 
-def _supports_queue_resume(binary: str) -> tuple[bool, str]:
+def _probe_codex_queue(binary: str, probe_args: tuple[str, ...], probe_require: tuple[str, ...]) -> tuple[bool, str]:
     try:
         res = subprocess.run(
-            [binary, "queue", "--help"],
+            [binary, *probe_args],
             capture_output=True,
             text=True,
             timeout=10,
@@ -35,54 +38,71 @@ def _supports_queue_resume(binary: str) -> tuple[bool, str]:
     if res.returncode != 0:
         return False, (res.stderr or res.stdout).strip() or f"exit {res.returncode}"
     help_text = res.stdout + "\n" + res.stderr
-    if "--thread" not in help_text or "--resume" not in help_text:
-        return False, "missing --thread/--resume flags in `codex queue --help`"
+    for token in probe_require:
+        if token not in help_text:
+            return False, f"missing {token!r} in `{' '.join(probe_args)}` output"
     return True, "ok"
 
 
-def resolve_codex_bin(configured: str | None = None) -> tuple[str | None, list[str]]:
+def resolve_codex_bin(
+    configured: str | None = None,
+    adapter: SendAdapter | None = None,
+    *,
+    base_dir: Path | None = None,
+) -> tuple[str | None, list[str]]:
     """
-    Find a codex binary that actually implements `codex queue --thread ... --resume`.
-    Returns (binary_path_or_None, diagnostic_notes).
+    Find a codex binary that implements the declared `send` adapter probe
+    (by default `codex queue --thread ... --resume`). Runtime path discovery only:
+    no user-specific absolute paths.
     """
-    explicit = os.environ.get("AGENTBUS_CODEX_BIN") or configured
-    candidates: list[str] = []
-    if explicit:
-        # When explicitly configured, fail closed on that binary rather than silently switching.
-        candidates.append(explicit)
-    else:
-        for raw in (*DEFAULT_CODEX_CANDIDATES, shutil.which("codex")):
-            if raw and raw not in candidates:
-                candidates.append(raw)
-
+    bin_spec = adapter.bin if adapter is not None else "codex"
+    candidates, _explicit = iter_binary_candidates(
+        bin_spec,
+        env_var="AGENTBUS_CODEX_BIN",
+        project_override=configured,
+        base_dir=base_dir,
+    )
+    probe_args = (adapter.probe_args if adapter is not None and adapter.probe_args else _DEFAULT_PROBE_ARGS)
+    probe_require = (
+        adapter.probe_require if adapter is not None and adapter.probe_require else _DEFAULT_PROBE_REQUIRE
+    )
     notes: list[str] = []
     for cand in candidates:
-        path = Path(cand)
-        if not (path.is_file() and os.access(path, os.X_OK)):
+        if not is_executable_file(cand):
             notes.append(f"{cand}: not executable")
             continue
-        ok, reason = _supports_queue_resume(cand)
+        ok, reason = _probe_codex_queue(cand, probe_args, probe_require)
         if ok:
             return cand, notes
         notes.append(f"{cand}: unsupported ({reason})")
     return None, notes
 
 
-def send_queue_message(
+def send_with_adapter(
+    adapter: SendAdapter,
     *,
     codex_bin: str,
-    thread_id: str,
+    session_id: str,
     message: str,
     cwd: str | None = None,
+    context: dict[str, Any] | None = None,
     timeout_s: int = 30,
 ) -> SendResult:
-    """
-    Send a message to an existing Codex session via `codex queue --thread ... --resume`.
-    Detects the stderr warning emitted when queueing succeeds but resume fails (CLI exits 0).
-    """
-    cmd = [codex_bin, "queue", "--thread", thread_id, "--message", message, "--resume"]
-    if cwd and Path(cwd).is_dir():
-        cmd.extend(["-C", cwd])
+    """Deliver one message using a declared codex-queue `send` adapter."""
+    ctx = context or {}
+    values: dict[str, Any] = {
+        "session_id": session_id,
+        "message": message,
+        "cwd": cwd or "",
+        "project_id": ctx.get("project_id", ""),
+        "run_id": ctx.get("run_id", ""),
+        "attempt_id": ctx.get("attempt_id", ""),
+        "dedupe_key": ctx.get("dedupe_key", ""),
+        "status": ctx.get("status", ""),
+    }
+    cmd = [codex_bin, *render_argv(adapter.args, values)]
+    if cwd and Path(cwd).is_dir() and adapter.cwd_args:
+        cmd.extend(render_argv(adapter.cwd_args, values))
     try:
         res = subprocess.run(
             cmd,

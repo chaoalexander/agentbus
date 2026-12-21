@@ -1,1 +1,1 @@
-"""Agent adapters for v0 (codex wake sender and dsh headless spawn wrapper)."""
+"""Agent-specific adapters (codex wake sender, dsh headless spawn) wired via agents.toml."""
