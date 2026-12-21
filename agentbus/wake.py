@@ -289,8 +289,8 @@ def _reconcile_wake_state_conn(conn, project_id: str, ts: int) -> dict[str, int]
                 if prior is None:
                     notify(
                         f"agentbus [{project_id}] WAKE_UNCONSUMED",
-                        f"{ob['run_id']}: codex thread {ob['target_session_id']} 有消息等你打开 "
-                        f"(wake {ob['wake_id']} queued but not consumed by due)",
+                        f"{ob['run_id']}: codex thread {ob['target_session_id']} has a queued message waiting — "
+                        f"open the thread (wake {ob['wake_id']} was not consumed by its due time)",
                     )
             except Exception:
                 if conn.in_transaction:

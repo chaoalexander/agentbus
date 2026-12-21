@@ -2,22 +2,33 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
-import argparse
-import json
-import sys
-import time
+import argparse, hashlib, json, math, os, sqlite3, sys, time
 
+from ..config import agentbus_home
 from ..events import derive_run_status
 from ..explain import _print_json
+from ..gitinfo import resolve_git_location
 from ..reaper import is_reaper_loaded
-from ..registry import list_projects, resolve_project
+from ..registry import ProjectError, list_projects, read_project_marker, resolve_project
 from ..store import connect_bus
 from ..wake import drain_outbox_for_project
 
+_URGENT_FLAGS = frozenset({"WAKE_UNCONSUMED", "STALLED", "DEAD_OUTBOX", "MANUAL_WAKE", "PLANNER_MAY_BE_CLOSED"})
+_RED, _RESET = "\x1b[31m", "\x1b[0m"
 
-def _collect_project_rows(project_id: str, codex_bin_cfg: str | None, now: int) -> list[dict[str, Any]]:
-    drain_outbox_for_project(project_id, codex_bin_cfg, now=now)
-    conn = connect_bus(project_id)
+
+def _connect_ro(path: Path) -> sqlite3.Connection:
+    wal = Path(str(path) + "-wal").exists() or Path(str(path) + "-shm").exists()
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro" + ("" if wal else "&immutable=1"), uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row; return conn
+
+def _collect_project_rows(project_id: str, codex_bin_cfg: str | None, now: int, *, readonly: bool = False) -> list[dict[str, Any]]:
+    if readonly:
+        path = agentbus_home() / "projects" / project_id / "bus.sqlite"
+        if not path.is_file(): return []
+        conn = _connect_ro(path)
+    else:
+        drain_outbox_for_project(project_id, codex_bin_cfg, now=now); conn = connect_bus(project_id)
     try:
         runs = conn.execute("SELECT * FROM runs ORDER BY created_at DESC, run_id DESC LIMIT 50").fetchall()
         items: list[dict[str, Any]] = []
@@ -63,7 +74,103 @@ def _collect_project_rows(project_id: str, codex_bin_cfg: str | None, now: int) 
         conn.close()
 
 
+def _render_ls_rows(rows: list[dict[str, Any]], *, color: bool = False) -> str:
+    if not rows:
+        return "(no runs)"
+    out = [f"{'PROJECT':<14} {'RUN':<18} {'ATTEMPT':<21} {'TO':<6} {'STATE':<12} {'FLAGS':<30} {'ACCEPT':<11} SUMMARY"]
+    for item in rows:
+        flags = ",".join(item["flags"]) if item["flags"] else "-"
+        pad = " " * max(0, 30 - len(flags))
+        if color and item["flags"]:
+            flags = ",".join((_RED + f + _RESET) if f in _URGENT_FLAGS else f for f in item["flags"]) + pad
+        else:
+            flags = f"{flags:<30}"
+        accept = item.get("acceptance") or "-"; summary = item["summary"].replace("\n", " ")[:60]
+        out.append(
+            f"{item['project_id']:<14} {item['run_id']:<18} {item['attempt_id']:<21} "
+            f"{item['target']:<6} {item['state']:<12} {flags} {accept:<11} {summary}"
+        )
+    return "\n".join(out)
+
+
+def _registry_ids(sql: str = "SELECT project_id FROM projects ORDER BY project_id ASC", params: tuple = ()) -> list[str]:
+    reg = agentbus_home() / "registry.sqlite"
+    if not reg.is_file(): return []
+    con = _connect_ro(reg)
+    try: return [r[0] for r in con.execute(sql, params)]
+    finally: con.close()
+
+
+def _readonly_projects(args: argparse.Namespace) -> list[str]:
+    if args.all:
+        return _registry_ids()
+    loc = resolve_git_location(Path.cwd())
+    marker = read_project_marker(loc.git_common_dir) if loc is not None else None
+    chosen = (args.project or os.environ.get("AGENTBUS_PROJECT") or "").strip()
+    if chosen:
+        if marker is not None and marker["project_id"] == chosen: return [chosen]
+        if _registry_ids("SELECT 1 FROM projects WHERE project_id = ?", (chosen,)): return [chosen]
+        raise ProjectError(f"project '{chosen}' is not registered (fail-closed)")
+    if loc is None: raise ProjectError(f"{Path.cwd()} is not inside a git repository (fail-closed)")
+    if marker is None:
+        raise ProjectError(f"git repository {loc.main_root} is not initialized (missing .git/agentbus.json); run `agentbus init` first")
+    return [marker["project_id"]]
+
+
+def _parse_interval(raw: str) -> float:
+    text = str(raw).strip().lower()
+    try: value = float(text[:-2]) / 1000.0 if text.endswith("ms") else float(text[:-1] if text.endswith("s") else text)
+    except ValueError as exc: raise ValueError(f"invalid --interval {raw!r}; use seconds or suffix s/ms") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"--interval must be positive finite seconds, got {raw!r}")
+    return value
+
+
+def _watch_frame(rows: list[dict[str, Any]], *, now: int, interval: float, all_projects: bool) -> str:
+    scope = "all projects" if all_projects else "current project"; ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+    header = f"agentbus ls --watch  {ts}  interval={interval:g}s  {scope}  |  read-only, Ctrl-C to quit"
+    return "\x1b[2J\x1b[H" + header + "\n" + _render_ls_rows(rows, color=True) + "\n"
+
+
+def _run_ls_watch(args: argparse.Namespace, interval: float) -> int:
+    project_ids = _readonly_projects(args)
+    interactive = sys.stdout.isatty() and not args.json
+    if interactive: sys.stdout.write("\x1b[?25l"); sys.stdout.flush()
+    last_hash: str | None = None
+    try:
+        while True:
+            now = int(time.time())
+            rows = [row for pid in project_ids for row in _collect_project_rows(pid, None, now, readonly=True)]
+            if args.json:
+                payload = {"ok": True, "generated_at": now, "interval_s": interval, "read_only": True, "all": bool(args.all), "runs": rows}
+                sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n"); sys.stdout.flush()
+            else:
+                digest = hashlib.sha256(json.dumps(rows, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+                if digest != last_hash:
+                    sys.stdout.write(_watch_frame(rows, now=now, interval=interval, all_projects=args.all))
+                    sys.stdout.flush()
+                    last_hash = digest
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if interactive: sys.stdout.write("\x1b[0m\x1b[?25h\n"); sys.stdout.flush()
+
+
 def _cmd_ls(args: argparse.Namespace) -> int:
+    if args.watch:
+        if (os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SESSION_ID")) and not args.force:
+            print("error: `agentbus ls --watch` is for humans; agents must use plain `agentbus ls` (it blocks your turn; pass --force only if you are not an agent)", file=sys.stderr)
+            return 2
+        if not sys.stdout.isatty() and not args.json:
+            print("error: `agentbus ls --watch` requires a TTY; use plain `agentbus ls` (or `--watch --json` for NDJSON ticks)", file=sys.stderr)
+            return 2
+        try:
+            interval = _parse_interval(args.interval)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        return _run_ls_watch(args, interval)
     now = int(time.time())
     if args.all:
         projects = list_projects()
@@ -79,18 +186,7 @@ def _cmd_ls(args: argparse.Namespace) -> int:
         _print_json({"ok": True, "reaper_loaded": reaper_loaded, "runs": rows})
         return 0
 
-    if not rows:
-        print("(no runs)")
-    else:
-        print(f"{'PROJECT':<14} {'RUN':<18} {'ATTEMPT':<21} {'TO':<6} {'STATE':<12} {'FLAGS':<30} {'ACCEPT':<11} SUMMARY")
-        for item in rows:
-            flags = ",".join(item["flags"]) if item["flags"] else "-"
-            accept = item.get("acceptance") or "-"
-            summary = item["summary"].replace("\n", " ")[:60]
-            print(
-                f"{item['project_id']:<14} {item['run_id']:<18} {item['attempt_id']:<21} "
-                f"{item['target']:<6} {item['state']:<12} {flags:<30} {accept:<11} {summary}"
-            )
+    print(_render_ls_rows(rows))
     if not reaper_loaded and sys.platform == "darwin":
         print(
             "\nwarning: com.agentbus.reap is not loaded (timeouts/async verify need `agentbus init --install-reaper`)",
@@ -102,6 +198,9 @@ def _cmd_ls(args: argparse.Namespace) -> int:
 def register(sub) -> None:
     p = sub.add_parser("ls", help="List runs in the current project (or --all projects).")
     p.add_argument("--all", action="store_true", help="Show runs across all registered projects.")
-    p.add_argument("--json", action="store_true", help="Output JSON.")
+    p.add_argument("--json", action="store_true", help="Output JSON (with --watch: one NDJSON object per tick).")
+    p.add_argument("--watch", action="store_true", help="Read-only foreground refresh (humans/TTY; Ctrl-C to quit).")
+    p.add_argument("--interval", default="3", help="--watch refresh interval in seconds (default: 3; e.g. 0.5, 3s, 500ms).")
+    p.add_argument("--force", action="store_true", help="Override the agent-environment refusal for --watch.")
     p.add_argument("--project", help="Explicit project ID override.")
     p.set_defaults(func=_cmd_ls)

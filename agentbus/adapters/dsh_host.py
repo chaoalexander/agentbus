@@ -305,7 +305,7 @@ def connect(force: bool = False,
 
 def send_prompt(session_id: str, text: str,
                 log: Callable[[str], None] = lambda _: None) -> SendResult:
-    fallback = (f"[agentbus] DSH 桌面投递失败，请手动粘贴到会话 {session_id}：\n{text}")
+    fallback = (f"[agentbus] DSH desktop delivery failed; paste this manually into session {session_id}:\n{text}")
     try:
         c = connect(log=log)
     except HostError as e:

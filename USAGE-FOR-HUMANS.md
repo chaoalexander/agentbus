@@ -1,6 +1,6 @@
 # agentbus Usage for Humans
 
-Four operator commands: **`init`**, **`cancel`**, **`doctor`**, **`why`**. The worker commands (`dispatch`, `claim`, `done`, `ls`) and planner acknowledgements (`accept`, `reject`, `planner-replied`) live in [USAGE-FOR-AGENTS.md](USAGE-FOR-AGENTS.md).
+Five operator commands: **`init`**, **`cancel`**, **`doctor`**, **`why`**, **`ls --watch`**. The worker commands (`dispatch`, `claim`, `done`, `ls`) and planner acknowledgements (`accept`, `reject`, `planner-replied`) live in [USAGE-FOR-AGENTS.md](USAGE-FOR-AGENTS.md).
 
 **Working precondition:** keep the planner window/thread open (Codex desktop) for fully unattended wake handling. With the window open, wakes drain and the planner runs the close-out command automatically; with it closed, messages are safely queued, flagged `WAKE_UNCONSUMED` + notified after 90s, and drained when the thread is opened. `dispatch` warns `planner_may_be_closed` with the thread id when no Codex window is detected.
 
@@ -8,22 +8,24 @@ Four operator commands: **`init`**, **`cancel`**, **`doctor`**, **`why`**. The w
 
 ```bash
 cd <git-repo>
-agentbus init [alias] [--install-reaper] [--queue-timeout 1h] [--lease 30m] \
-  [--planner-grace 10m] [--verify-timeout 10m] [--max-retries 1] \
+agentbus init [alias] [--install-reaper] [--install-agent-rules] \
+  [--queue-timeout 1h] [--lease 30m] [--planner-grace 10m] \
+  [--verify-timeout 10m] [--max-retries 1] \
   [--codex-bin <path>] [--dsh-bin <path>]
 ```
 
 - Registers the repo by canonical `git-common-dir` into `~/.agentbus/registry.sqlite`, creates `~/.agentbus/projects/<alias>/bus.sqlite` (`0700`/`0600`), and writes the repo marker `<git-common-dir>/agentbus.json` (`0600`). Normal commands resolve the project from **cwd + marker** and never read the global registry; the registry is used by the global reaper/doctor and explicit cross-project `--project` lookups.
 - `--install-reaper` installs/reloads the single global LaunchAgent `~/Library/LaunchAgents/com.agentbus.reap.plist` (`StartInterval=30`) that runs timeouts, async verify, outbox retries, and stalled-planner alerts for every registered project. On Linux, schedule `agentbus _reap` with cron/systemd instead.
+- `--install-agent-rules` idempotently creates or updates a marked block (`<!-- agentbus:begin --> ... <!-- agentbus:end -->`, <= 8 lines) in the repository-root `AGENTS.md`. Existing surrounding content is preserved; an existing block is updated in place; re-running leaves the file unchanged. The block contains the dispatch command without an explicit caller flag (Codex auto-detects `CODEX_THREAD_ID`), the `ACTION_REQUIRED` close-out rule, the `done --token` contract, and "no `--watch` for agents". DSH workers need no resident rule: host-injected prompts and `claim` output already include the token and done contract.
 - Binary paths are discovered at runtime (`AGENTBUS_CODEX_BIN`/`AGENTBUS_DSH_BIN` > `init --codex-bin/--dsh-bin` > `agents.toml` > `PATH` > system app-bundle fallbacks).
 
 ### Declarative adapters: `~/.agentbus/agents.toml`
 
 Copy [agents.example.toml](agents.example.toml) to `~/.agentbus/agents.toml` to customize. Each agent declares its own `mode` (`pull` default; `spawn` and `host` opt-in) and optional capabilities:
 
-- **`[agents.<id>.spawn]`** — headless worker launcher (DSH `kind = "dsh-headless"`). Missing => spawn requests degrade to pull mode. Headless spawns always include `--add-dir <project_root>`, `--add-dir ~/.agentbus/projects/<id>/` (so the worker can run `agentbus done` and write logs unattended), `--add-dir ~/.agentbus` (so the worker can read `registry.sqlite`; measured necessary), and `--add-dir <git_common_dir>` when outside the root.
-- **`[agents.<id>.send]`** — message delivery into an existing session: `kind = "codex-queue"` for codex planner wakes, `kind = "dsh-host"` for the optional desktop Host adapter (also used by `dispatch --mode host`). Missing => wakes degrade to notification + pasteable text (`MANUAL_WAKE`). All wake text ends with three executable close-out commands (`accept` / `reject` / `dispatch`) and the rule to RUN one; prose-only replies do not clear `WAITING_PLANNER`. Codex wakes are measured: `codex queue` exit 0 only moves the row to `dispatched`; strong consumption is `rollout_advanced` (rollout mtime/size snapshot taken at dispatch), while `queue_row_gone` alone is only `consumed_weak`. Host `accepted: true` is likewise only `dispatched`; host consumption requires a new `turn/start` record. Without strong evidence by +90s the run shows `WAKE_UNCONSUMED`, notifies, and keeps retrying; migrated legacy `sent` rows are `consumed_legacy_unknown` (迁移前无消费测量).
-- **`dsh-host` is optional and best-effort**: it discovers the desktop Host's random loopback port at runtime, derives the auth cookie at call time from `~/.dsh/.credentials.yaml` (never printed), and uses only `session/create`, `session/rename`, `session/list`, `session/prompt`, and (on accept of a dedicated session) `workspace/archiveSession` — never `session/search`. Any failure — app not running, missing credentials, auth/API error, unmatched session — degrades to notification + printed pasteable text. It is never the default or the only path.
+- **`[agents.<id>.spawn]`** — headless worker launcher (DSH `kind = "dsh-headless"`). Missing => spawn requests degrade to pull mode. Headless spawns always include `--add-dir <project_root>`, `--add-dir ~/.agentbus/projects/<id>/` (so the worker can run `agentbus done` and write logs unattended), `--add-dir ~/.agentbus` (so the worker can read `registry.sqlite`; measured necessary), and `--add-dir <git_common_dir>` when outside the root. OpenCode is supported declaratively in `pull` mode with zero Python changes (`[agents.opencode] mode = "pull"`); automated spawn for non-DSH CLIs is deferred to a generic config-layer spawn kind (no adapter hack).
+- **`[agents.<id>.send]`** — message delivery into an existing session: `kind = "codex-queue"` for codex planner wakes, `kind = "dsh-host"` for the optional desktop Host adapter (also used by `dispatch --mode host`). Missing => wakes degrade to notification + pasteable text (`MANUAL_WAKE`). All wake text ends with three executable close-out commands (`accept` / `reject` / `dispatch`) and the rule to RUN one; prose-only replies do not clear `WAITING_PLANNER`. Codex wakes are measured: `codex queue` exit 0 only moves the row to `dispatched`; strong consumption is `rollout_advanced` (rollout mtime/size snapshot taken at dispatch), while `queue_row_gone` alone is only `consumed_weak`. Host `accepted: true` is likewise only `dispatched`; host consumption requires a new `turn/start` record. Without strong evidence by +90s the run shows `WAKE_UNCONSUMED`, notifies, and keeps retrying; migrated legacy `sent` rows are `consumed_legacy_unknown` (pre-migration consumption was never measured).
+- **`dsh-host` is optional and best-effort**: it discovers the desktop Host's random loopback port at runtime, derives the auth cookie at call time from `~/.dsh/.credentials.yaml` (never printed), and uses exactly five session/workspace operations — `session/list`, `session/create`, `session/rename`, `session/prompt`, `workspace/archiveSession` — plus two read-only checks (`session/state`, `session/events`) to confirm a turn started; it **never** calls `session/search`. Any failure — app not running, missing credentials, auth/API error, unmatched session — degrades to notification + printed pasteable text. It is never the default or the only path.
 
 When no file (and no `$AGENTBUS_AGENTS_TOML`) exists, the built-in table matching `agents.example.toml` is used. A present file replaces the built-in table completely (omitted agents/capabilities are absent, which triggers the degradation above).
 
@@ -54,7 +56,7 @@ agentbus cancel --run <run-id> [--reason "<text>"] [--project <id>]
 agentbus doctor [--project <id>] [--json]
 ```
 
-Checks Python/runtime, agentbus home, `agents.toml` (source, per-agent spawn/send adapters, binary probes; `dsh-host` is reported as declared best-effort), reaper plist/loaded state (and flags a stale `PYTHONPATH` after moving the checkout), every registered project's bus DB (pending/dead/manual wakes, queue expiry, stalled runs), and caller identity environment. Each problem prints a `fix:` line. Exit code is 1 only when a `fail` check exists.
+Checks Python/runtime, agentbus home, `agents.toml` (source, per-agent spawn/send adapters, binary probes; `dsh-host` is reported as declared best-effort), reaper plist/loaded state (and flags a stale `PYTHONPATH` after moving the checkout), the current/selected repository's `AGENTS.md` agentbus rules block (warns with `fix: agentbus init --install-agent-rules` when missing), every registered project's bus DB (pending/dead/manual wakes, queue expiry, stalled runs), and caller identity environment. Each problem prints a `fix:` line. Exit code is 1 only when a `fail` check exists.
 
 ## 4. `why` — full causal timeline
 
@@ -62,7 +64,23 @@ Checks Python/runtime, agentbus home, `agents.toml` (source, per-agent spawn/sen
 agentbus why <run-id> [--json] [--project <id>]
 ```
 
-Prints run/attempt state, derived flags, acceptance (`unaccepted` / `accepted` / `rejected` with reason/note), wake clocks (`wake_clocks:` — `wake_dispatched_at`, `consume_due_at`, `consumed_at`, `evidence`, `strength`), `planner_may_be_closed`, every recorded event in order (dispatch, queue, claim, verify, host session renamed/archived, outbox dispatch, wake consumed/consumed_weak/unconsumed, planner_replied, receipt settlement, timeouts, cancel, reopen, stall alerts, accept/reject), outbox delivery attempts + evidence, a plain-language `DIAGNOSIS`, and copyable `NEXT` commands. If a wake was not consumed within 90s (`WAKE_UNCONSUMED`), the diagnosis names the exact codex thread to open; weak-only evidence shows `WAKE_CONSUMED_WEAK`; legacy migrated rows note 迁移前无消费测量; observed planner replies show their summary and source; if a wake requires manual delivery (`MANUAL_WAKE`), the full pasteable text is printed under `WAKE TEXT (paste manually)`. `why` first runs a zero-quota local wake reconciliation.
+Prints run/attempt state, derived flags, acceptance (`unaccepted` / `accepted` / `rejected` with reason/note), wake clocks (`wake_clocks:` — `wake_dispatched_at`, `consume_due_at`, `consumed_at`, `evidence`, `strength`), `planner_may_be_closed`, every recorded event in order (dispatch, queue, claim, verify, host session renamed/archived, outbox dispatch, wake consumed/consumed_weak/unconsumed, planner_replied, receipt settlement, timeouts, cancel, reopen, stall alerts, accept/reject), outbox delivery attempts + evidence, a plain-language `DIAGNOSIS`, and copyable `NEXT` commands. If a wake was not consumed within 90s (`WAKE_UNCONSUMED`), the diagnosis names the exact codex thread to open; weak-only evidence shows `WAKE_CONSUMED_WEAK`; legacy migrated rows note that pre-migration consumption was never measured; observed planner replies show their summary and source; if a wake requires manual delivery (`MANUAL_WAKE`), the full pasteable text is printed under `WAKE TEXT (paste manually)`. `why` first runs a zero-quota local wake reconciliation.
+
+## 5. `ls --watch` — read-only terminal refresh (humans only)
+
+```bash
+agentbus ls --watch [--interval 3] [--all] [--project <id>] [--force]
+agentbus ls --watch --json [--interval 3] [--all]   # NDJSON, one object per tick
+```
+
+- **Read-only by contract**: opens project SQLite with `mode=ro` (and `immutable=1` when no WAL sidecar exists, so it creates no `-wal`/`-shm` files). It never runs wake reconciliation, outbox retries, reaper kickstart, notifications, or any write. `why` does run local reconciliation first — `--watch` deliberately does not reuse that path.
+- **Foreground terminal loop, not a service**: no plist, no daemon. Redraws use ANSI clear-screen; the snapshot is hashed so unchanged content is not redrawn (no flicker). Header shows last-redraw timestamp, interval, project scope, and `read-only, Ctrl-C to quit`.
+- `--interval` defaults to `3` seconds; accepts bare seconds (`0.5`), `s` (`3s`) or `ms` (`500ms`). Positive finite values only.
+- Only actionable flags are highlighted: `WAKE_UNCONSUMED`, `STALLED`, `DEAD_OUTBOX`, `MANUAL_WAKE`, `PLANNER_MAY_BE_CLOSED`. Other text stays plain.
+- **Ctrl-C exits 0**, restores the cursor, resets color, and leaves no ANSI state behind.
+- Non-TTY (pipes, cron, CI) fails with an error and tells you to use plain `agentbus ls`, except `--watch --json`, which prints one compact JSON object per tick (NDJSON: `ok`, `generated_at`, `interval_s`, `read_only`, `all`, `runs`) for future xbar/SwiftBar-style integrations.
+- **Agent guard**: if `CODEX_THREAD_ID` or `CODEX_SESSION_ID` is set, `--watch` refuses with "for humans; agents must use plain `agentbus ls`" unless `--force` is given. Agents must never use `--watch` (it blocks their turn); see [USAGE-FOR-AGENTS.md](USAGE-FOR-AGENTS.md).
+- Supports `--all` across registered projects (read-only registry query).
 
 ## First-run smoke test
 

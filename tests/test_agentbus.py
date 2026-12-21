@@ -267,7 +267,7 @@ raise SystemExit(1)
         )
 
         self._orig_env = os.environ.copy()
-        for key in ("AGENTBUS_AGENTS_TOML", "AGENTBUS_CALLER", "CODEX_THREAD_ID", "AGENTBUS_PROJECT"):
+        for key in ("AGENTBUS_AGENTS_TOML", "AGENTBUS_CALLER", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "AGENTBUS_PROJECT"):
             os.environ.pop(key, None)
         os.environ["AGENTBUS_HOME"] = str(self.home)
         os.environ["AGENTBUS_NO_NOTIFY"] = "1"
@@ -964,9 +964,9 @@ raise SystemExit(1)
         self.assertEqual(why1["derived"]["wake_evidence"], "legacy_sent_unmeasured")
         self.assertEqual(why1["derived"]["wake_evidence_strength"], "unknown")
         self.assertIsNone(why1["derived"]["consumed_at"])
-        self.assertTrue(any("迁移前无消费测量" in r for r in why1["diagnosis"]["reasons"]))
+        self.assertTrue(any("pre-migration consumption was never measured" in r for r in why1["diagnosis"]["reasons"]))
         why_legacy_text = self.run_cli("why", "legacy-0001", cwd=repo)
-        self.assertIn("迁移前无消费测量", why_legacy_text.stdout)
+        self.assertIn("pre-migration consumption was never measured", why_legacy_text.stdout)
 
         # The pre-upgrade queued run got a concrete deadline, so the reaper still expires and wakes it.
         stats = reap_project(proj, now=t0 + 20 + 3601)
@@ -2403,7 +2403,7 @@ args = ["--profile", "{{profile}}", "--json", "--permission-mode", "{{permission
             failed = dsh_host.send_prompt("s1", "hello host")
         self.assertFalse(failed.ok)
         self.assertEqual(failed.kind, "not_running")
-        self.assertIn("手动粘贴", failed.fallback_text)
+        self.assertIn("paste this manually", failed.fallback_text)
         self.assertIn("hello host", failed.fallback_text)
 
     def test_host_mode_dispatch_resolution_token_and_fallback(self) -> None:
@@ -2872,7 +2872,7 @@ kind = "dsh-host"
 
         reply = self.run_cli(
             "planner-replied", "--run", d["run_id"],
-            "--summary", "0003 回执已复核关闭。HEAD 为 8364f91，12 条原有未跟踪记录保持不变。",
+            "--summary", "Receipt 0003 rechecked and closed; HEAD is 8364f91, 12 pre-existing untracked entries unchanged.",
             cwd=repo,
         )
         self.assertEqual(reply.returncode, 0, reply.stderr)
@@ -2881,10 +2881,10 @@ kind = "dsh-host"
         why = self._why(d["run_id"], repo)
         ev = [e for e in why["timeline"] if e["kind"] == "planner_replied"][-1]
         self.assertEqual(ev["data"]["source"], "human_window_confirmation")
-        self.assertIn("0003 回执已复核关闭", ev["data"]["summary"])
+        self.assertIn("Receipt 0003 rechecked", ev["data"]["summary"])
         # Reply evidence alone does not acknowledge; structured accept/reject/dispatch is still required.
         self.assertEqual(why["derived"]["flags"], ["WAITING_PLANNER"])
-        self.assertTrue(any("planner reply observed" in r and "0003 回执已复核关闭" in r for r in why["diagnosis"]["reasons"]))
+        self.assertTrue(any("planner reply observed" in r and "Receipt 0003 rechecked" in r for r in why["diagnosis"]["reasons"]))
         # Explicit --source override is recorded verbatim.
         reply2 = self.run_cli(
             "planner-replied", "--run", d["run_id"], "--summary", "follow-up", "--source", "operator_log", cwd=repo
@@ -2921,7 +2921,7 @@ kind = "dsh-host"
             self.assertEqual(dj["planner_window_count"], 0)
             self.assertTrue(any("planner_may_be_closed" in w and "tclosed" in w for w in dj["warnings"]))
             self.assertIn("planner_may_be_closed", dry.stderr)
-            self.assertIn("回唤会停在队列直到你打开 thread tclosed", dry.stderr)
+            self.assertIn("stay queued until you open thread tclosed", dry.stderr)
             self.assertEqual(json.loads(self.run_cli("ls", "--json", cwd=repo).stdout)["runs"], [])
 
             disp = self.invoke_main(
@@ -3231,6 +3231,297 @@ kind = "dsh-host"
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM outbox WHERE status='consumed_legacy_unknown'").fetchone()[0], 2)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM outbox WHERE status='consumed' AND wake_evidence='rollout_advanced'").fetchone()[0], 1)
         conn.close()
+
+    def test_init_install_agent_rules_idempotent_update_and_doctor_check(self) -> None:
+        from agentbus.agent_rules import BLOCK, BEGIN_MARK, END_MARK, install_agent_rules
+
+        repo = _init_git_repo(self.root / "rules")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        rules_path = repo / "AGENTS.md"
+        self.assertFalse(rules_path.exists())
+        doc = json.loads(self.run_cli("doctor", "--json", cwd=repo).stdout)
+        checks = {(c["area"], c["name"]): c for c in doc["checks"]}
+        self.assertEqual(checks[("agents", "rules")]["status"], "warn")
+        self.assertIn("agentbus init --install-agent-rules", checks[("agents", "rules")]["fix"])
+        self.assertFalse(checks[("agents", "rules")]["data"]["present"])
+
+        # Content budget: <= 8 lines, marker block, no --from in the template.
+        self.assertLessEqual(len(BLOCK.splitlines()), 8)
+        self.assertNotIn("--from", BLOCK)
+        self.assertTrue(BLOCK.startswith(BEGIN_MARK) and BLOCK.endswith(END_MARK))
+
+        first = self.run_cli("init", "--install-agent-rules", cwd=repo)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        rj = json.loads(first.stdout)["agent_rules"]
+        self.assertEqual((rj["status"], Path(rj["path"]), rj["lines"]), ("created", rules_path.resolve(), len(BLOCK.splitlines())))
+        text1 = rules_path.read_text(encoding="utf-8")
+        self.assertEqual(text1.count(BEGIN_MARK), 1)
+        self.assertEqual(text1.count(END_MARK), 1)
+        self.assertIn("agentbus dispatch --to <agent> --prompt-file task.md", text1)
+        self.assertIn("Never run `agentbus ls --watch`", text1)
+        self.assertNotIn("--from", text1)
+
+        # Second run is a no-op; block is not duplicated.
+        second = self.run_cli("init", "--install-agent-rules", cwd=repo)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(json.loads(second.stdout)["agent_rules"]["status"], "unchanged")
+        self.assertEqual(rules_path.read_text(encoding="utf-8"), text1)
+
+        # Existing surrounding content is preserved; a stale block updates in place.
+        stale = text1.replace("Never run `agentbus ls --watch` from an agent (it blocks your turn); humans only.", "stale rule")
+        rules_path.write_text("# Project rules\n\n" + stale.rstrip() + "\n\n## After\nkeep me\n", encoding="utf-8")
+        updated = self.run_cli("init", "--install-agent-rules", cwd=repo)
+        self.assertEqual(updated.returncode, 0, updated.stderr)
+        self.assertEqual(json.loads(updated.stdout)["agent_rules"]["status"], "updated")
+        text2 = rules_path.read_text(encoding="utf-8")
+        self.assertTrue(text2.startswith("# Project rules\n\n" + BEGIN_MARK))
+        self.assertTrue(text2.endswith("## After\nkeep me\n"))
+        self.assertEqual(text2.count(BEGIN_MARK), 1)
+        self.assertEqual(text2.count(END_MARK), 1)
+        self.assertNotIn("stale rule", text2)
+        self.assertIn("Never run `agentbus ls --watch`", text2)
+
+        # Appends to an existing AGENTS.md without a block; preserves original content.
+        other = _init_git_repo(self.root / "rules2")
+        self.assertEqual(self.run_cli("init", "--install-agent-rules", cwd=other).returncode, 0)
+        other_rules = other / "AGENTS.md"
+        other_rules.write_text("# Existing\n\n- keep this\n", encoding="utf-8")
+        res = self.run_cli("init", "--install-agent-rules", cwd=other)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)["agent_rules"]["status"], "updated")
+        out = other_rules.read_text(encoding="utf-8")
+        self.assertTrue(out.startswith("# Existing\n\n- keep this\n\n" + BEGIN_MARK))
+        self.assertEqual(out.count(BEGIN_MARK), 1)
+
+        # Doctor sees the block and returns OK with no fix.
+        doc2 = json.loads(self.run_cli("doctor", "--json", cwd=repo).stdout)
+        checks2 = {(c["area"], c["name"]): c for c in doc2["checks"]}
+        self.assertEqual(checks2[("agents", "rules")]["status"], "ok")
+        self.assertIsNone(checks2[("agents", "rules")]["fix"])
+        self.assertTrue(checks2[("agents", "rules")]["data"]["present"])
+        self.assertEqual(doc2["summary"]["fail"], 0)
+
+        # Malformed partial markers fail closed instead of duplicating.
+        bad = self.root / "rules-bad"
+        bad.mkdir()
+        (bad / "AGENTS.md").write_text(f"x\n{BEGIN_MARK}\nx\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            install_agent_rules(bad)
+
+    def test_ls_watch_interval_renderer_highlights_and_snapshot_no_redraw(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+        import io
+        from agentbus.commands import ls as ls_mod
+
+        self.assertEqual(ls_mod._parse_interval("3"), 3.0)
+        self.assertEqual(ls_mod._parse_interval("3s"), 3.0)
+        self.assertEqual(ls_mod._parse_interval("500ms"), 0.5)
+        self.assertEqual(ls_mod._parse_interval("0.25"), 0.25)
+        for bad in ("0", "-1", "abc", "nan", "inf", ""):
+            with self.assertRaises(ValueError):
+                ls_mod._parse_interval(bad)
+
+        def item(flags: list[str]) -> dict:
+            return {
+                "project_id": "p", "run_id": "p-0001", "attempt_id": "p-0001-a1",
+                "target": "dsh", "state": "succeeded", "flags": flags, "summary": "ok", "acceptance": "unaccepted",
+            }
+
+        urgent = ["WAKE_UNCONSUMED", "STALLED", "DEAD_OUTBOX", "MANUAL_WAKE", "PLANNER_MAY_BE_CLOSED"]
+        for flag in urgent:
+            rendered = ls_mod._render_ls_rows([item([flag])], color=True)
+            self.assertIn(f"\x1b[31m{flag}\x1b[0m", rendered)
+            self.assertNotIn("\x1b[", ls_mod._render_ls_rows([item([flag])], color=False))
+        for flag in ("WAITING_PLANNER", "WAITING_CONSUME", "OUTBOX_PENDING", "WAKE_CONSUMED_WEAK"):
+            rendered = ls_mod._render_ls_rows([item(["WAKE_UNCONSUMED", flag])], color=True)
+            self.assertIn(f"\x1b[31mWAKE_UNCONSUMED\x1b[0m", rendered)
+            self.assertNotIn(f"\x1b[31m{flag}\x1b[0m", rendered)
+        self.assertEqual(ls_mod._render_ls_rows([]), "(no runs)")
+        frame = ls_mod._watch_frame([item(["WAITING_PLANNER"])], now=0, interval=3.0, all_projects=False)
+        self.assertTrue(frame.startswith("\x1b[2J\x1b[H"))
+        self.assertIn("interval=3s", frame)
+        self.assertIn("current project", frame)
+        self.assertIn("read-only, Ctrl-C to quit", frame)
+        self.assertNotIn("\x1b[31m", frame)
+        self.assertIn("all projects", ls_mod._watch_frame([], now=0, interval=0.5, all_projects=True))
+
+        # Same snapshot on consecutive ticks -> only the first frame is emitted (hash dedup).
+        out = io.StringIO()
+        args = SimpleNamespace(watch=True, json=False, all=False, interval=3.0, force=False, project=None)
+        with mock.patch.object(ls_mod, "_readonly_projects", return_value=["p"]), mock.patch.object(
+            ls_mod, "_collect_project_rows", return_value=[item(["WAITING_PLANNER"])]
+        ), mock.patch.object(ls_mod.time, "time", return_value=1_700_000_000), mock.patch.object(
+            ls_mod.time, "sleep", side_effect=[None, KeyboardInterrupt]
+        ), mock.patch.object(ls_mod.sys, "stdout", out):
+            rc = ls_mod._run_ls_watch(args, 3.0)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue().count("\x1b[2J\x1b[H"), 1)
+        self.assertIn("read-only, Ctrl-C to quit", out.getvalue())
+
+    def test_ls_watch_cli_refusals_ndjson_readonly_and_ctrl_c(self) -> None:
+        import hashlib
+        import signal
+        from unittest import mock
+
+        repo = _init_git_repo(self.root / "watch")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        proj = get_project("watch")
+        assert proj is not None
+        prompt = self.root / "watch.md"
+        prompt.write_text("Watch test\n", encoding="utf-8")
+        d = json.loads(
+            self.run_cli("dispatch", "--to", "pull", "--from", "codex:twatch", "--prompt-file", str(prompt), cwd=repo).stdout
+        )
+        c = json.loads(self.run_cli("claim", "--run", d["run_id"], "--agent", "w", "--json", cwd=repo).stdout)
+        done = self.run_cli("done", "--token", c["attempt_token"], "--run", d["run_id"], "--status", "succeeded", "--summary", "watch done", cwd=repo)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.wait_for(lambda: len(self.read_wakes()) == 1)
+        # Force the outbox row to be due with the queue row still present: a normal ls/drain
+        # would now reconcile it to unconsumed + notify. Watch must not touch anything.
+        conn = connect_bus("watch")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("UPDATE outbox SET consume_due_at = ? WHERE run_id = ?", (int(time.time()) - 5, d["run_id"]))
+        conn.execute("COMMIT")
+        before_outbox = [dict(r) for r in conn.execute("SELECT * FROM outbox ORDER BY id").fetchall()]
+        before_events = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        conn.close()
+
+        # Non-TTY without --json refuses and points at plain ls.
+        non_tty = self.run_cli("ls", "--watch", cwd=repo)
+        self.assertEqual(non_tty.returncode, 2)
+        self.assertIn("requires a TTY", non_tty.stderr)
+        self.assertIn("plain `agentbus ls`", non_tty.stderr)
+        # Non-TTY with --json is allowed; invalid interval still fails cleanly.
+        bad_int = self.run_cli("ls", "--watch", "--json", "--interval", "nope", cwd=repo)
+        self.assertEqual(bad_int.returncode, 2)
+        self.assertIn("invalid --interval", bad_int.stderr)
+
+        # Agent environment refuses even with --json; both CODEX_THREAD_ID and CODEX_SESSION_ID.
+        for key in ("CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+            refused = self.run_cli("ls", "--watch", "--json", cwd=repo, env_extra={key: "agent-session"})
+            self.assertEqual(refused.returncode, 2)
+            self.assertIn("for humans", refused.stderr)
+            self.assertIn("plain `agentbus ls`", refused.stderr)
+
+        # Fake osascript logger proves no notification is sent by watch.
+        notify_log = self.root / "notify_calls.log"
+        fake_osascript = self.bin_dir / "osascript"
+        fake_osascript.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + json.dumps(str(notify_log)) + "\n",
+            encoding="utf-8",
+        )
+        fake_osascript.chmod(0o755)
+
+        db_dir = self.home / "projects" / "watch"
+        def dir_hashes() -> dict[str, str]:
+            return {
+                p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in sorted(db_dir.iterdir())
+                if p.name.startswith("bus.sqlite")
+            }
+
+        hashes_before = dir_hashes()
+        env = dict(self.env)
+        env["AGENTBUS_NO_NOTIFY"] = "0"
+        p = subprocess.Popen(
+            [sys.executable, "-m", "agentbus", "ls", "--watch", "--json", "--interval", "100ms"],
+            cwd=str(repo), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+        lines: list[str] = []
+        try:
+            first = p.stdout.readline()
+            second = p.stdout.readline()
+            lines = [first, second]
+            self.assertTrue(first.strip() and second.strip(), "watch --json produced no NDJSON ticks")
+            p.send_signal(signal.SIGINT)
+            out_rest, err = p.communicate(timeout=8)
+            lines.extend([ln for ln in out_rest.splitlines() if ln.strip()])
+        finally:
+            if p.poll() is None:
+                p.kill(); p.wait()
+        self.assertEqual(p.returncode, 0, err)
+        self.assertEqual(err.strip(), "")
+        parsed = [json.loads(ln) for ln in lines]
+        self.assertGreaterEqual(len(parsed), 2)
+        for obj in parsed:
+            self.assertTrue(obj["ok"])
+            self.assertTrue(obj["read_only"])
+            self.assertEqual(obj["interval_s"], 0.1)
+            self.assertIn("WAKE_UNCONSUMED", obj["runs"][0]["flags"])
+        # Read-only proof: DB files byte-identical, outbox untouched, no events, no notifications.
+        self.assertEqual(dir_hashes(), hashes_before)
+        conn = connect_bus("watch")
+        self.assertEqual([dict(r) for r in conn.execute("SELECT * FROM outbox ORDER BY id").fetchall()], before_outbox)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], before_events)
+        self.assertEqual(conn.execute("SELECT status FROM outbox").fetchone()["status"], "dispatched")
+        conn.close()
+        self.assertFalse(notify_log.exists(), "watch must not trigger notifications")
+
+        # --all works in NDJSON mode across projects.
+        p_all = subprocess.Popen(
+            [sys.executable, "-m", "agentbus", "ls", "--watch", "--json", "--all", "--interval", "100ms"],
+            cwd=str(repo), env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            line = p_all.stdout.readline()
+            self.assertTrue(line.strip())
+            p_all.send_signal(signal.SIGINT)
+            p_all.communicate(timeout=8)
+        finally:
+            if p_all.poll() is None:
+                p_all.kill(); p_all.wait()
+        self.assertEqual(p_all.returncode, 0)
+        all_obj = json.loads(line)
+        self.assertTrue(all_obj["all"])
+        self.assertEqual([r["run_id"] for r in all_obj["runs"]], [d["run_id"]])
+
+        # Interactive TTY frame + Ctrl-C: exit 0, cursor restored, no traceback / leftover ANSI state.
+        import pty
+        master, slave = pty.openpty()
+        pty_proc = subprocess.Popen(
+            [sys.executable, "-m", "agentbus", "ls", "--watch", "--interval", "200ms"],
+            cwd=str(repo), env=self.env, stdin=slave, stdout=slave, stderr=slave, close_fds=True,
+        )
+        os.close(slave)
+        data = b""
+        try:
+            deadline = time.time() + 5
+            while b"read-only, Ctrl-C to quit" not in data and time.time() < deadline:
+                import select
+                r, _, _ = select.select([master], [], [], 0.2)
+                if r:
+                    data += os.read(master, 4096)
+            pty_proc.send_signal(signal.SIGINT)
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                r, _, _ = select.select([master], [], [], 0.05)
+                if r:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    data += chunk
+                elif pty_proc.poll() is not None:
+                    break
+            pty_proc.wait(timeout=5)
+        finally:
+            os.close(master)
+            if pty_proc.poll() is None:
+                pty_proc.kill(); pty_proc.wait()
+        text = data.decode("utf-8", errors="replace")
+        self.assertEqual(pty_proc.returncode, 0)
+        self.assertIn("\x1b[2J\x1b[H", text)
+        self.assertIn("agentbus ls --watch", text)
+        self.assertIn("interval=0.2s", text)
+        self.assertIn("read-only, Ctrl-C to quit", text)
+        self.assertIn("\x1b[?25h", text)  # cursor restored
+        self.assertNotIn("Traceback", text)
+        self.assertIn("\x1b[31mWAKE_UNCONSUMED\x1b[0m", text)  # urgent flag highlighted
 
     def test_credential_audit_cookie_and_secret_never_leak(self) -> None:
         from unittest import mock

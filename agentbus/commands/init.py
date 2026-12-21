@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 import argparse
 
+from ..agent_rules import install_agent_rules
 from ..config import parse_duration
 from ..explain import _print_json
 from ..reaper import install_reaper_plist
@@ -68,6 +69,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
     }
     if args.install_reaper:
         result["reaper"] = install_reaper_plist()
+    if args.install_agent_rules:
+        result["agent_rules"] = install_agent_rules(proj.root_path)
     _print_json(result)
     return 0
 
@@ -85,4 +88,9 @@ def register(sub) -> None:
     p.add_argument("--codex-bin", help="Pinned codex binary supporting `queue --resume`.")
     p.add_argument("--dsh-bin", help="Pinned dsh CLI binary.")
     p.add_argument("--install-reaper", action="store_true", help="Install the single global launchd reaper plist.")
+    p.add_argument(
+        "--install-agent-rules",
+        action="store_true",
+        help="Idempotently add/update the marked agentbus block in the repo root AGENTS.md.",
+    )
     p.set_defaults(func=_cmd_init)

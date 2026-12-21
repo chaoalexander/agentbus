@@ -108,6 +108,7 @@ def _demo_env(home: Path) -> dict[str, str]:
     env["CODEX_HOME"] = str(home / "codex_home")
     env["AGENTBUS_NO_NOTIFY"] = "1"
     env["AGENTBUS_DISABLE_KICKSTART"] = "1"
+    env["AGENTBUS_DISABLE_WINDOW_CHECK"] = "1"
     env["PYTHONPATH"] = _package_parent()
     return env
 

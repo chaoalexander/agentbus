@@ -61,7 +61,8 @@ def _build_why_diagnosis(
     if derived.get("wake_evidence_unknown"):
         reasons.append(
             f"wake {derived.get('wake_id')} outbox row was migrated from legacy 'sent' status: "
-            f"证据强度=unknown，迁移前无消费测量 (pre-migration consumption was never measured; evidence={derived.get('wake_evidence')})"
+            f"evidence strength=unknown; pre-migration consumption was never measured "
+            f"(evidence={derived.get('wake_evidence')})"
         )
     if derived.get("planner_may_be_closed") and (
         derived.get("waiting_consume") or derived.get("wake_unconsumed") or derived.get("consumed_weak")
@@ -69,9 +70,9 @@ def _build_why_diagnosis(
         thread = derived.get("planner_thread_id") or derived.get("wake_thread_id") or "<thread>"
         reasons.append(
             f"planner_may_be_closed: no open Codex desktop window was detected when this run was dispatched; "
-            f"回唤会停在队列直到你打开 thread {thread} (the wake stays queued until that thread is opened)"
+            f"the wake stays queued until you open thread {thread}"
         )
-        actions.append(f"open codex thread {thread} (回唤会停在队列直到你打开 thread {thread})")
+        actions.append(f"open codex thread {thread} so the queued wake drains")
     if derived.get("waiting_consume") and active_attempt is not None:
         reasons.append(
             f"wake {derived['wake_id']} for {active_attempt['attempt_id']} was dispatched to codex thread "
@@ -87,17 +88,17 @@ def _build_why_diagnosis(
             "rollout mtime/size evidence or accept/reject"
         )
         thread = derived.get("wake_thread_id") or "<thread>"
-        actions.append(f"open codex thread {thread} to make the turn start (rollout advances) (有消息等你打开)")
+        actions.append(f"open codex thread {thread} to make the turn start (rollout advances)")
         actions.extend(close_cmds)
     if derived.get("wake_unconsumed") and active_attempt is not None:
         reasons.append(
             f"WAKE_UNCONSUMED: wake {derived['wake_id']} for {active_attempt['attempt_id']} was queued to codex "
             f"thread {derived.get('wake_thread_id')} at {_fmt_ts(derived.get('wake_dispatched_at'))} but no "
             f"consumption evidence by {_fmt_ts(derived.get('consume_due_at'))} (queued item still present or "
-            "rollout unchanged); the planner has NOT received it — open that thread (有消息等你打开) or it will be retried"
+            "rollout unchanged); the planner has NOT received it — open that thread or it will be retried"
         )
         actions.append(
-            f"open codex thread {derived.get('wake_thread_id')} so its queued message is consumed (有消息等你打开)"
+            f"open codex thread {derived.get('wake_thread_id')} so its queued message is consumed"
         )
 
     if derived["queue_expired"] and active_attempt is not None:
@@ -387,7 +388,7 @@ def _cmd_why(args: argparse.Namespace) -> int:
         if derived.get("wake_dispatched_at") or derived.get("consume_due_at") or derived.get("consumed_at"):
             ev_text = derived.get("wake_evidence") or "-"
             if derived.get("wake_evidence_unknown"):
-                ev_text += " (unknown: 迁移前无消费测量)"
+                ev_text += " (unknown: pre-migration consumption not measured)"
             print(
                 f"wake_clocks: dispatched={_fmt_ts(derived.get('wake_dispatched_at'))} "
                 f"consume_due={_fmt_ts(derived.get('consume_due_at'))} "

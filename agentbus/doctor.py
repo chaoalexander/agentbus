@@ -10,10 +10,12 @@ from typing import Any
 
 from . import __version__
 from .adapters.codex import resolve_codex_bin
+from .agent_rules import agent_rules_path, has_agent_rules
 from .adapters.dsh import resolve_dsh_bin, verify_dsh_profile
 from .agents import AgentsConfig, AgentsConfigError, agents_config_path, load_agents_config
 from .config import REAPER_LABEL, REAPER_PLIST_PATH, agentbus_home
 from .events import derive_run_status
+from .gitinfo import resolve_git_location
 from .registry import ProjectError, ProjectRecord, get_project, list_projects
 from .reaper import is_reaper_loaded
 from .store import connect_bus
@@ -313,6 +315,24 @@ def run_doctor(project_id: str | None = None) -> dict[str, Any]:
         _check_agents(add, cfg, probe_cfg)
 
     _check_reaper(add)
+
+    rules_root: Path | None = None
+    if target_proj is not None:
+        rules_root = target_proj.root_path
+    else:
+        loc = resolve_git_location(Path.cwd())
+        if loc is not None and (loc.git_common_dir / "agentbus.json").is_file():
+            rules_root = loc.main_root
+    if rules_root is not None:
+        rules_ok = has_agent_rules(rules_root)
+        add(
+            "agents",
+            "rules",
+            "ok" if rules_ok else "warn",
+            f"{agent_rules_path(rules_root)} {'contains' if rules_ok else 'is missing'} the marked agentbus block",
+            None if rules_ok else "agentbus init --install-agent-rules",
+            {"path": str(agent_rules_path(rules_root)), "present": rules_ok},
+        )
 
     projects = [target_proj] if target_proj is not None else list_projects()
     if not projects:

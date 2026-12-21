@@ -36,8 +36,8 @@ def _planner_window_notice(caller_agent: str, caller_session_id: str) -> tuple[b
     if count == 0:
         notice = (
             f"planner_may_be_closed: no open Codex desktop window detected; "
-            f"回唤会停在队列直到你打开 thread {caller_session_id} "
-            "(the wake stays queued until that thread is opened)"
+            f"the wake will stay queued until you open thread {caller_session_id} "
+            "(open that thread so the queued message drains)"
         )
         return True, count, notice
     return False, count, None
