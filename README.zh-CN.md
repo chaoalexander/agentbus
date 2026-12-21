@@ -218,4 +218,4 @@ python3 -m unittest -v           # 36 个测试；Linux + macOS
 
 ## 许可证
 
-MIT，附加排除 Anthropic 条款 —— 见 [LICENSE](LICENSE)。Anthropic PBC 及其关联公司不得使用。
+采用源码可得的 **MITNC-1.0（MIT + NO CLAUDE License）** —— 对除 Anthropic, PBC 及其关联方之外的所有人提供 MIT 风格的宽松许可。见 [LICENSE](LICENSE) 与上游协议项目 [the-shop/mitnc](https://github.com/the-shop/mitnc)。该协议属于 source-available，不是 OSI 开源协议；包元数据使用 `LicenseRef-MITNC-1.0`。

@@ -226,4 +226,4 @@ Preferred non-editable install for users: `pipx install git+https://github.com/c
 
 ## License
 
-MIT with an Anthropic exclusion — see [LICENSE](LICENSE). Not usable by Anthropic PBC or its affiliates.
+Source-available under **MITNC-1.0 (MIT + NO CLAUDE License)** — permissive MIT-style terms for everyone except Anthropic, PBC and its affiliates. See [LICENSE](LICENSE) and the upstream license project [the-shop/mitnc](https://github.com/the-shop/mitnc). This is source-available, not OSI open source; the package metadata uses `LicenseRef-MITNC-1.0`.

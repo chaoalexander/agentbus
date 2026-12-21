@@ -19,7 +19,7 @@ First public alpha release. macOS-first, single maintainer, Python 3.11+ standar
 - `agentbus init --install-agent-rules`: idempotent marked block in `<repo>/AGENTS.md` (<= 8 lines) plus `doctor` check.
 - `agentbus ls --watch`: read-only (`mode=ro`) foreground terminal refresh, default 3s interval, highlighted actionable flags, snapshot-change redraw, Ctrl-C exits 0, `--watch --json` NDJSON ticks, agent-environment refusal with `--force` override; no plist/service.
 - Declarative `agents.toml` adapters (`codex-queue`, `dsh-headless`, `dsh-host`) and zero-code `pull` declaration for OpenCode.
-- Bilingual README (English + `README.zh-CN.md`), MIT license with an Anthropic exclusion, GitHub Actions CI on Ubuntu/macOS with Python 3.11/3.13.
+- Bilingual README (English + `README.zh-CN.md`), MITNC-1.0 (MIT + NO CLAUDE License, `LicenseRef-MITNC-1.0`) from [the-shop/mitnc](https://github.com/the-shop/mitnc), GitHub Actions CI on Ubuntu/macOS with Python 3.11/3.13.
 
 ### Honest limitations
 
