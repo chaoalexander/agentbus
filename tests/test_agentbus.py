@@ -4429,7 +4429,8 @@ kind = "dsh-host"
         self.assertIn(str(other_ws), data["cwd_choices"])
         self.assertEqual(data["cwd_choices"][0], str(repo.resolve()))
 
-        plain = self.invoke_main("dsh-options", cwd=repo)
+        with mock.patch.object(dsh_host, "model_catalog", return_value=catalog):
+            plain = self.invoke_main("dsh-options", cwd=repo)
         self.assertEqual(plain.returncode, 0, plain.stderr)
         self.assertIn("DSH default model: opencode-go/deepseek-v4.1-flash", plain.stdout)
         self.assertIn("opencode-go/deepseek-v4.1-flash", plain.stdout)
