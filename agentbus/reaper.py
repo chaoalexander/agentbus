@@ -376,21 +376,22 @@ def reap_project(proj: ProjectRecord, *, now: int | None = None, spawn_workers: 
                         raise
                     try:
                         pid = spawn_verify_detached(proj.project_id, aid)
-                        cur = conn.execute(
-                            "UPDATE attempts SET verify_pid = ? WHERE attempt_id = ? AND verify_pid IS NULL AND wake_enqueued = 0",
+                        # A very fast verify worker may finish and enqueue its wake before this
+                        # update runs; still record that the reaper dispatched it (and its pid).
+                        conn.execute(
+                            "UPDATE attempts SET verify_pid = COALESCE(verify_pid, ?) WHERE attempt_id = ?",
                             (pid, aid),
                         )
-                        if cur.rowcount == 1:
-                            log_event(
-                                conn,
-                                kind="verification_dispatched",
-                                run_id=row["run_id"],
-                                attempt_id=aid,
-                                actor="reaper",
-                                data={"wrapper_pid": pid},
-                                ts=ts,
-                            )
-                            stats["verify_started"] += 1
+                        log_event(
+                            conn,
+                            kind="verification_dispatched",
+                            run_id=row["run_id"],
+                            attempt_id=aid,
+                            actor="reaper",
+                            data={"wrapper_pid": pid},
+                            ts=ts,
+                        )
+                        stats["verify_started"] += 1
                     except Exception as exc:
                         conn.execute("BEGIN IMMEDIATE")
                         try:
