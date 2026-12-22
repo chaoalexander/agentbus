@@ -121,7 +121,10 @@ def _probe_bridge(bridge: dict[str, Any], timeout: float = 1.5) -> tuple[bool, s
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return False, f"dsh-exec status returned http={resp.status}"
-            raw = resp.read(4096).decode("utf-8", errors="replace")
+            # The status payload carries the run list and lifecycle detail and
+            # grows with history; a fixed byte cap truncates it and the JSON
+            # parse fails, which would wrongly mark a healthy bridge offline.
+            raw = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         return False, f"dsh-exec status returned http={exc.code}"
     except Exception as exc:
