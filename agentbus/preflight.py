@@ -249,7 +249,21 @@ def run_dispatch_preflight(
                 details={"cwd": str(resolved_work_dir)},
             )
     else:
-        resolved_work_dir = project.root_path.resolve()
+        cfg_work = str(project.config.get("work_dir") or "").strip()
+        if cfg_work:
+            cand = Path(cfg_work).expanduser()
+            if not cand.is_absolute():
+                cand = cwd / cand
+            resolved_work_dir = cand.resolve()
+            if not resolved_work_dir.is_dir():
+                raise PreflightError(
+                    "cwd_not_directory",
+                    f"configured work_dir is not a directory: {resolved_work_dir}",
+                    fix_command="fix the project work_dir config or pass --cwd DIR",
+                    details={"cwd": str(resolved_work_dir)},
+                )
+        else:
+            resolved_work_dir = project.root_path.resolve()
 
     try:
         lease_s = parse_duration(lease_raw) if lease_raw else int(project.config["lease_s"])

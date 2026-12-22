@@ -57,6 +57,7 @@ DEFAULT_PROJECT_CONFIG = {
     "codex_bin": None,
     "dsh_bin": None,
     "dshx_bin": None,
+    "work_dir": None,
 }
 
 _DURATION_RE = re.compile(r"^\s*(\d+)\s*([smhSMH]?)\s*$")
