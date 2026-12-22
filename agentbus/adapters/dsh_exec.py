@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -49,30 +50,51 @@ def _explicit_candidate(raw: str) -> str:
 
 
 def resolve_dshx_bin(configured: str | None = None) -> tuple[str | None, list[str]]:
-    """Find the dshx CLI: env > project config > PATH > desktop profile node_modules."""
+    """Find the dshx CLI: env > project config > PATH > desktop profile node_modules.
+
+    A stale or bogus explicit override (AGENTBUS_DSHX_BIN / project dshx_bin) no
+    longer short-circuits discovery: when it does not resolve to an executable
+    file we warn and keep looking through PATH and the desktop profile, so a bad
+    override cannot silently force the headless transport. A valid override still
+    takes priority.
+    """
+    notes: list[str] = []
+    override: str | None = None
+    override_label: str | None = None
     env_override = os.environ.get("AGENTBUS_DSHX_BIN")
     if env_override:
-        candidates = [_explicit_candidate(env_override)]
+        override, override_label = _explicit_candidate(env_override), "AGENTBUS_DSHX_BIN"
     elif configured:
-        candidates = [_explicit_candidate(str(configured))]
-    else:
-        candidates = []
-        which = shutil.which("dshx")
-        if which:
-            candidates.append(which)
-        home = dsh_home()
-        for path in (
-            home / "profiles" / "desktop" / "node_modules" / ".bin" / "dshx",
-            home / "profiles" / "desktop" / "node_modules" / "dsh-exec" / "bin" / "dshx",
-        ):
-            text = str(path)
-            if text not in candidates:
-                candidates.append(text)
-    notes: list[str] = []
+        override, override_label = _explicit_candidate(str(configured)), "project dshx_bin"
+
+    candidates: list[str] = []
+    if override is not None:
+        candidates.append(override)
+    which = shutil.which("dshx")
+    if which and which not in candidates:
+        candidates.append(which)
+    home = dsh_home()
+    for path in (
+        home / "profiles" / "desktop" / "node_modules" / ".bin" / "dshx",
+        home / "profiles" / "desktop" / "node_modules" / "dsh-exec" / "bin" / "dshx",
+    ):
+        if str(path) not in candidates:
+            candidates.append(str(path))
+
     for cand in candidates:
         if is_executable_file(cand):
+            if override is not None and cand != override:
+                note = f"{override_label}={override!r} is not executable; using discovered {cand!r}"
+                notes.append(note)
+                sys.stderr.write(f"agentbus: warning: {note}\n")
             return str(Path(cand).expanduser()), notes
-        notes.append(f"{cand}: not executable")
+    if override is not None:
+        note = f"{override_label}={override!r} is not executable and discovery found no dshx"
+        notes.append(note)
+        sys.stderr.write(f"agentbus: warning: {note}\n")
+    else:
+        for cand in candidates:
+            notes.append(f"{cand}: not executable")
     return None, notes
 
 
@@ -166,11 +188,14 @@ def dshx_availability(configured: str | None = None) -> dict[str, Any]:
             }
         )
         return base
+    detail = f"dsh-exec bridge online (pid={bridge.get('pid')}, port={bridge.get('port')})"
+    if notes:
+        detail = f"{detail}; {'; '.join(notes)}"
     base.update(
         {
             "available": True,
             "reason": "ok",
-            "detail": f"dsh-exec bridge online (pid={bridge.get('pid')}, port={bridge.get('port')})",
+            "detail": detail,
             "bridge_port": bridge.get("port"),
             "bridge_pid": bridge.get("pid"),
         }
