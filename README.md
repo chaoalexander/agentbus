@@ -31,6 +31,12 @@ Install once; the first command to run is `agentbus demo`. It takes a few second
 - **One timeline that explains everything.** Every state change is an append-only event; `agentbus why <run>` shows clocks, evidence strength, outbox attempts, diagnosis, and copyable next commands.
 - **Independent projects.** Projects are resolved from `cwd` + `<git-common-dir>/agentbus.json`; cross-project tokens/run IDs fail closed.
 
+## Delivery modes at a glance
+
+- **Pull** — human-triggered on dispatch (a macOS notification alerts you). Needs no adapters and works with any agent that can run `agentbus claim` / `done`.
+- **Spawn** — launches a fresh worker. agentbus prefers the `dshx` desktop bridge so the session appears live in the sidebar, and transparently falls back to the headless profile when the bridge is unavailable or cannot express the requested effort.
+- **Host** — injects into an existing desktop DSH session via its local Host API. Best-effort and always degrades; never the only delivery path.
+
 ## Using it in a real repository
 
 ```bash
@@ -174,12 +180,6 @@ Before building v0, we tested the installed CLIs on macOS:
 1. **Two `codex` binaries**: `~/.npm-global/bin/codex` lacked `queue`; the ChatGPT.app bundled CLI (`0.179.0-alpha.5.1`) has `queue --thread ... --message ... --resume`. `agentbus` probes candidates with `codex queue --help` and refuses unsupported ones.
 2. **`codex queue` is not delivery**: busy/idle loaded threads drain normally; `--resume` still exits `0` with a warning when it cannot resume (`Warning: message was queued, but could not resume thread ...`). Desktop app-server is stdio-only, with no connectable `--remote` control socket, so the CLI cannot force-load an unopened thread. agentbus measures local evidence instead (`rollout_advanced` strong, `queue_row_gone` weak) and surfaces `WAKE_UNCONSUMED` + retries.
 3. **`dsh --profile headless` / `dshx`**: the headless CLI itself has no `--model` flag, so agentbus selects models by passing a per-attempt `--patch` overlay, with the headless profile defaulting to `opencode-go/deepseek-v4.1-flash` + `high` and credential resolution enabled. When the `dsh-exec` desktop plugin bridge is online, spawn prefers its `dshx` CLI (same task prompt over stdin JSON events; live sidebar session) and falls back to headless automatically if the bridge/CLI is absent or the requested effort (e.g. `max`) is outside the dshx CLI whitelist. `session.lock` failures are classified structurally; Electron `SecCodeCheckValidity` noise on stderr is ignored. A real headless worker could not read `~/.agentbus/registry.sqlite` until the state root was added to `--add-dir`.
-
-## Agents, modes, and adapters
-
-- **Pull** is human-triggered on dispatch (macOS notification alerts the user). It needs no adapters and works with any agent that can run `agentbus claim` / `done`.
-- **Spawn** passes the prompt on stdin with the attempt token and `done` contract; `--verify` runs asynchronously. Spawn auto-retry on timeout is allowed once only when the full repo snapshot (`HEAD` + full `git status --porcelain`) is unchanged.
-- **Host** is best-effort and always degrades; it is never the only path.
 
 ## Architecture guarantees
 

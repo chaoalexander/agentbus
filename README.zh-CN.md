@@ -31,6 +31,12 @@ agentbus doctor      # 可选：检查本机环境
 - **一条时间线解释一切。** 每次状态变化都是只追加事件；`agentbus why <run>` 展示时钟、证据强度、outbox 重试、诊断和可直接复制的下一步命令。
 - **项目隔离。** 项目通过 `cwd` + `<git-common-dir>/agentbus.json` 解析；跨项目 token/run ID 一律拒绝。
 
+## 投递模式一览
+
+- **Pull** —— 派单时由人工触发（macOS 通知提醒你）。不需要适配器，任何能运行 `agentbus claim` / `done` 的 Agent 都行。
+- **Spawn** —— 启动新的 worker。agentbus 优先使用 `dshx` 桌面桥接（会话立刻显示在左侧栏），桥接不可用或无法表达所请求的推理程度时，透明回退到 headless profile。
+- **Host** —— 通过本地 Host API 注入已有的桌面 DSH 会话。尽力而为、总会降级，从来不是唯一投递路径。
+
 ## 在真实仓库里使用
 
 ```bash
