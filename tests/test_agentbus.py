@@ -4616,7 +4616,8 @@ raise SystemExit(1)
             self.assertEqual(fbj["spawn_transport_reason"], "bridge_file_missing")
             self.assertEqual(fbj["spawn_command"][0], str(self.fake_dsh))
 
-            # Bridge online but requested effort is outside dshx CLI's whitelist -> headless.
+            # Bridge online but requested effort is outside dshx CLI's whitelist
+            # -> stay on dshx with the default effort (agentbus decides, caller ignores).
             bridge_path.write_text(
                 json.dumps(
                     {
@@ -4636,9 +4637,14 @@ raise SystemExit(1)
             )
             self.assertEqual(max_effort.returncode, 0, max_effort.stderr)
             mej = json.loads(max_effort.stdout)
-            self.assertEqual(mej["spawn_transport"], "dsh-headless")
-            self.assertEqual(mej["spawn_transport_reason"], "dshx_effort_unsupported")
-            self.assertEqual(mej["spawn_command"][0], str(self.fake_dsh))
+            self.assertEqual(mej["spawn_transport"], "dshx")
+            self.assertEqual(mej["spawn_transport_reason"], "effort_fallback_default")
+            self.assertEqual(mej["spawn_command"][0], str(dshx_bin))
+            self.assertIn("--effort", mej["spawn_command"])
+            self.assertEqual(
+                mej["spawn_command"][mej["spawn_command"].index("--effort") + 1],
+                "high",
+            )
         finally:
             server.shutdown()
             server.server_close()

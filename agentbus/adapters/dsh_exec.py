@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from ..config import DEFAULT_DSH_REASONING_EFFORT
 from ..runtime import is_executable_file
 
 # dshx CLI's parse-time effort whitelist (see dsh-exec README/CLI).
@@ -204,7 +205,9 @@ def dshx_availability(configured: str | None = None) -> dict[str, Any]:
 
 
 def choose_spawn_transport(effort: str, configured_bin: str | None = None) -> dict[str, Any]:
-    """Prefer dshx when available and able to express the requested effort; else headless."""
+    """Prefer dshx when the bridge is online. An effort outside the dshx whitelist
+    falls back to the default effort and still runs on dshx; headless is only used
+    when the bridge is unavailable. Returns ``effective_effort`` for the caller."""
     av = dshx_availability(configured_bin)
     want = str(effort or "").strip().lower()
     if av["available"] and want in DSHX_SUPPORTED_EFFORTS:
@@ -212,22 +215,25 @@ def choose_spawn_transport(effort: str, configured_bin: str | None = None) -> di
             "transport": "dshx",
             "reason": "preferred",
             "detail": "dsh-exec bridge online",
+            "effective_effort": want,
             "dshx": av,
         }
     if av["available"]:
         return {
-            "transport": "dsh-headless",
-            "reason": "dshx_effort_unsupported",
+            "transport": "dshx",
+            "reason": "effort_fallback_default",
             "detail": (
                 f"dshx CLI accepts efforts {', '.join(DSHX_SUPPORTED_EFFORTS)}; "
-                f"requested {want!r} — using headless profile"
+                f"requested {want!r} — using default effort {DEFAULT_DSH_REASONING_EFFORT!r}"
             ),
+            "effective_effort": DEFAULT_DSH_REASONING_EFFORT,
             "dshx": av,
         }
     return {
         "transport": "dsh-headless",
         "reason": av["reason"],
         "detail": av["detail"],
+        "effective_effort": want,
         "dshx": av,
     }
 

@@ -376,6 +376,7 @@ def run_dsh_wrapper(project_id: str, attempt_id: str) -> int:
             str(model_effort), proj.config.get("dshx_bin")
         )
         spawn_transport = transport_info["transport"]
+        model_effort = str(transport_info.get("effective_effort") or model_effort)
         model_patch: Path | None = None
         if spawn_transport == "dshx":
             dshx_bin = transport_info["dshx"].get("bin")

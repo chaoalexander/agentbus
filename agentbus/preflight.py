@@ -415,6 +415,7 @@ def run_dispatch_preflight(
         )
         spawn_transport = transport_info["transport"]
         spawn_transport_reason = transport_info["reason"]
+        target_reasoning_effort = str(transport_info.get("effective_effort") or target_reasoning_effort)
         if spawn_transport == "dshx":
             dshx_bin = transport_info["dshx"].get("bin")
             if not isinstance(dshx_bin, str) or not dshx_bin:

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..adapters import dsh_exec, dsh_host
+from ..agents import AgentsConfigError, load_agents_config
 from ..config import (
     DEFAULT_DSH_MODEL,
     DEFAULT_DSH_REASONING_EFFORT,
@@ -123,11 +124,52 @@ def _cmd_dsh_options(args: argparse.Namespace) -> int:
 
     transport = dsh_exec.choose_spawn_transport(default_effort, proj.config.get("dshx_bin"))
     dshx = transport.get("dshx") if isinstance(transport.get("dshx"), dict) else {}
+    work_dir = str(proj.config.get("work_dir") or proj.root_path)
+    eff_perm = str(proj.config.get("dsh_permission_mode") or "workspace-write")
+    eff_approval = str(proj.config.get("dsh_approval_policy") or "ask")
+    agents_payload: dict[str, Any] = {}
+    agents_targets: list[str] = ["pull", "dsh"]
+    try:
+        agents_cfg = load_agents_config()
+        agents_payload = {aid: spec.summary() for aid, spec in agents_cfg.agents.items()}
+        agents_targets = agents_cfg.supported_targets()
+    except AgentsConfigError as exc:
+        warnings.append(f"agents config unavailable: {exc}")
+    dispatch_parameters: dict[str, Any] = {
+        "--to": {"meaning": "target agent id, or 'pull' for manual claim", "values": agents_targets},
+        "--mode": {"meaning": "drive mode", "values": ["pull", "spawn", "host"]},
+        "--prompt-file": {"meaning": "path to the markdown/text task prompt (required)"},
+        "--from": {"meaning": "caller session, e.g. codex:<thread-uuid>"},
+        "--model": {"meaning": "DSH model as provider/model", "default": default_model},
+        "--reasoning-effort": {
+            "meaning": "DSH reasoning effort",
+            "values": list(REASONING_EFFORT_CHOICES),
+            "default": default_effort,
+            "dshx_supported": list(dsh_exec.DSHX_SUPPORTED_EFFORTS),
+            "note": "a value outside the dshx whitelist falls back to the default effort and still runs on dshx",
+        },
+        "--cwd": {"meaning": "working directory for the task", "default": work_dir},
+        "--permission-mode": {
+            "meaning": "DSH permission preset (file-write scope)",
+            "values": ["read-only", "workspace-write", "danger-full-access"],
+            "default": eff_perm,
+        },
+        "--approval-policy": {
+            "meaning": "DSH approval policy for out-of-scope operations",
+            "values": ["ask", "never"],
+            "default": eff_approval,
+        },
+    }
     payload: dict[str, Any] = {
         "ok": True,
         "generated_at": int(time.time()),
         "project_id": proj.project_id,
         "target": "dsh",
+        "work_dir": work_dir,
+        "permission_mode": eff_perm,
+        "approval_policy": eff_approval,
+        "dispatch_parameters": dispatch_parameters,
+        "agents": agents_payload,
         "default_model": default_model,
         "default_reasoning_effort": default_effort,
         "reasoning_effort_choices": list(REASONING_EFFORT_CHOICES),
@@ -160,6 +202,15 @@ def _cmd_dsh_options(args: argparse.Namespace) -> int:
         f"default reasoning effort: {default_effort} "
         f"(choices: {', '.join(REASONING_EFFORT_CHOICES)})"
     )
+    print(f"work directory for tasks: {work_dir}")
+    print(f"permission mode: {eff_perm}   approval policy: {eff_approval}")
+    if agents_payload:
+        print(f"agents ({len(agents_payload)}):")
+        for aid, spec in agents_payload.items():
+            print(
+                f"  {aid:<12} mode={spec['mode']}  "
+                f"spawn={spec['spawn'] or '-'}  send={spec['send'] or '-'}"
+            )
     print(f"default working directory: {default_cwd}")
     print(f"spawn transport: {transport['transport']} ({transport['reason']})")
     if models:
