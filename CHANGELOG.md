@@ -2,6 +2,12 @@
 
 All notable changes to agentbus are documented here.
 
+## [Unreleased]
+
+### Fixed
+
+- Sandboxed worker sessions (e.g. DSH `workspace-write` workers where `~/.agentbus` is readable but not writable): the global registry now uses DELETE (rollback journal) mode instead of WAL. A WAL registry cannot be opened while SQLite must create the `-shm`/`-wal` index files, so every registry read failed with `unable to open database file`, and `done` from a non-git task cwd (dshx `--cwd` parent layout) exited 1 without writing a receipt. DELETE mode needs no directory writes for reads; the busy-timeout retry loop covers the rare init-time write races; connecting normalizes legacy WAL registries in place. `done` from outside the repo now resolves the registered project and lands its receipt at the registered project's `.git/agentbus/receipts/`, where the reaper settles it. Per-project bus databases stay WAL.
+
 ## [0.1.0] - 2026-12-21
 
 First public alpha release. macOS-first, single maintainer, Python 3.11+ standard library only.

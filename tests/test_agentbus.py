@@ -597,6 +597,87 @@ raise SystemExit(1)
         self.wait_for(lambda: len(self.read_wakes()) == 2, timeout=10.0)
         self.assertIn("status=GATE_FAILED", self.read_wakes()[1]["message"])
 
+    def test_registry_journal_mode_delete_and_legacy_wal_conversion(self) -> None:
+        """The registry stays in DELETE (rollback journal) mode so sandboxed sessions
+        (readable but not writable ~/.agentbus) can read it without SQLite creating
+        -shm/-wal index files; a legacy WAL registry is normalized in place."""
+        repo = _init_git_repo(self.root / "regmode")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode, 0)
+        db = self.home / "registry.sqlite"
+        conn = sqlite3.connect(db)
+        try:
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+        finally:
+            conn.close()
+
+        # Simulate a legacy WAL registry: switch the header to WAL, then close cleanly
+        # (checkpointed; -wal/-shm removed; the header stays WAL).
+        conn = sqlite3.connect(db)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("CREATE TABLE IF NOT EXISTS legacy_probe(x)")
+        finally:
+            conn.close()
+        conn = sqlite3.connect(db)
+        try:
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        finally:
+            conn.close()
+
+        proj = get_project("regmode")
+        self.assertIsNotNone(proj)
+        conn2 = sqlite3.connect(db)
+        try:
+            self.assertEqual(conn2.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+            # Conversion must not lose data.
+            self.assertEqual(conn2.execute("SELECT count(*) FROM legacy_probe").fetchone()[0], 0)
+        finally:
+            conn2.close()
+        self.assertFalse(Path(str(db) + "-wal").exists())
+        self.assertFalse(Path(str(db) + "-shm").exists())
+
+    def test_done_receipt_fallback_when_bus_unreachable_from_outside_repo(self) -> None:
+        """dshx worker layout: the task cwd is a non-git parent dir while the
+        registered project repo lives deeper, and the bus DB is unreachable
+        (workspace-write sandbox). done resolves the project via the registry and
+        lands the receipt where the reaper scans instead of failing closed."""
+        from unittest import mock
+
+        repo = _init_git_repo(self.root / "srcrepo")
+        self.assertEqual(self.run_cli("init", cwd=repo).returncode,  0)
+        prompt = self.root / "srcrepo.md"
+        prompt.write_text("Receipt from outside the repo\n", encoding="utf-8")
+        d = json.loads(
+            self.run_cli(
+                "dispatch", "--to", "pull", "--from", "codex:tr", "--prompt-file", str(prompt), cwd=repo
+            ).stdout
+        )
+        c = json.loads(self.run_cli("claim", "--run", d["run_id"], "--agent", "w", "--json", cwd=repo).stdout)
+
+        work_dir = self.root / "workdir-outside"
+        work_dir.mkdir()
+        with mock.patch(
+            "agentbus.commands.done.connect_bus",
+            side_effect=sqlite3.OperationalError("unable to open database file (14)"),
+        ):
+            fb = self.invoke_main(
+                "done", "--project", "srcrepo", "--run", d["run_id"], "--token", c["attempt_token"],
+                "--status", "succeeded", "--summary", "sandboxed done from parent dir",
+                cwd=work_dir,
+            )
+        self.assertEqual(fb.returncode, 0, fb.stderr)
+        fbj = json.loads(fb.stdout)
+        self.assertTrue(fbj["ok"])
+        self.assertTrue(fbj["receipt_fallback"])
+        self.assertEqual(fbj["project_id"], "srcrepo")
+        fb_path = Path(fbj["receipt_path"])
+        self.assertEqual(fb_path.parent, (repo / ".git" / "agentbus" / "receipts").resolve())
+        rdata = json.loads(fb_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            (rdata["project_id"], rdata["token"], rdata["run_id"], rdata["status"]),
+            ("srcrepo", c["attempt_token"], d["run_id"], "succeeded"),
+        )
+
     def test_concurrent_registry_init(self) -> None:
         repos = [_init_git_repo(self.root / f"proj-{i}") for i in range(6)]
         procs = [

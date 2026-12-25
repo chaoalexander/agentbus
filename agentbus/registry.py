@@ -48,7 +48,14 @@ def _connect_registry() -> sqlite3.Connection:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA busy_timeout=5000")
-            conn.execute("PRAGMA journal_mode=WAL")
+            # The registry is a low-contention lookup database; WAL is not needed here and
+            # is actively harmful for sandboxed sessions (e.g. a DSH workspace-write worker
+            # that can read ~/.agentbus but not write it): a WAL database cannot be opened
+            # while SQLite must still create the -shm/-wal index files, so every read fails
+            # with "unable to open database file". DELETE (rollback journal) needs no
+            # directory writes for reads; the busy_timeout + retry loop above covers the
+            # rare init-time write races, and connecting normalizes legacy WAL registries.
+            conn.execute("PRAGMA journal_mode=DELETE")
             conn.execute(_REGISTRY_SCHEMA)
             try:
                 os.chmod(path, 0o600)

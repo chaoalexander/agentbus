@@ -67,7 +67,7 @@ agentbus done --token <ATTEMPT_TOKEN> --status succeeded|failed|blocked \
 ```
 
 - Use the token from `claim`, a spawn prompt, or the injected host/fallback prompt. Never guess the active attempt.
-- **Sandboxed worker contract (write a file)**: if the bus DB / global registry is unreachable (workspace-write sandbox), `agentbus done` writes `0600` `<git-common-dir>/agentbus/receipts/<token>.json` inside the repo and exits 0 with `receipt_fallback: true`. Do **not** retry or request sandbox escalation — the reaper settles the receipt on its next sweep (`receipt_settled`). Project resolution uses cwd + `.git/agentbus.json`; no global registry access is needed.
+- **Sandboxed worker contract (write a file)**: if the bus DB is unreachable (workspace-write sandbox: `~/.agentbus` readable but not writable; the DELETE-journal registry stays readable), `agentbus done` writes `0600` `<git-common-dir>/agentbus/receipts/<token>.json` inside the repo and exits 0 with `receipt_fallback: true`. Do **not** retry or request sandbox escalation — the reaper settles the receipt on its next sweep (`receipt_settled`). Project resolution uses cwd + `.git/agentbus.json`; from a task cwd outside the repo it reads the global registry instead, which needs no directory writes, so escalation is never required.
 - Never report `succeeded` if required steps or tests failed.
 - Exiting without calling `done` yields `ORPHANED` or `TIMEOUT`, never `SUCCEEDED`.
 - Duplicate `done` for the same recorded attempt is ignored without sending another wake.
